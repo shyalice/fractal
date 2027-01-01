@@ -12,9 +12,14 @@
 @property (nonatomic, copy) NSString *tweak;
 @end
 
-@implementation TweakPrefsViewController { NSArray<NSDictionary *> *_rows; }
+@implementation TweakPrefsViewController { NSArray<NSDictionary *> *_rows, *_settings; }
 - (instancetype)initWithTweak:(NSString *)tweak {
-    if ((self = [super initWithStyle:UITableViewStyleInsetGrouped])) { _tweak = [tweak copy]; _rows = prefs_schema(tweak) ?: @[]; self.title = tweak; }
+    if ((self = [super initWithStyle:UITableViewStyleInsetGrouped])) {
+        _tweak = [tweak copy];
+        _rows = prefs_schema(tweak) ?: @[];
+        _settings = [_rows filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSDictionary *r, id b) { return [r[@"kind"] integerValue] != PrefNote; }]];
+        self.title = tweak;
+    }
     return self;
 }
 - (void)viewDidLoad {
@@ -27,7 +32,7 @@
     [a addAction:[UIAlertAction actionWithTitle:T(@"Reset") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) { prefs_reset(self->_tweak); [self.tableView reloadData]; }]];
     [a addAction:[UIAlertAction actionWithTitle:T(@"Cancel") style:UIAlertActionStyleCancel handler:nil]]; [self presentViewController:a animated:YES completion:nil];
 }
-- (NSArray<NSDictionary *> *)settings { return [_rows filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSDictionary *r, id b) { return [r[@"kind"] integerValue] != PrefNote; }]]; }
+- (NSArray<NSDictionary *> *)settings { return _settings; }
 - (NSString *)notes { NSMutableArray *a = [NSMutableArray array]; for (NSDictionary *r in _rows) if ([r[@"kind"] integerValue] == PrefNote) [a addObject:T(r[@"title"])]; return [a componentsJoinedByString:@"\n"]; }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { return 1; }
 - (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s { return [self settings].count; }
