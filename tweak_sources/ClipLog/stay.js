@@ -323,6 +323,13 @@ const Panel = newClass("JinsbClipLogPanel", "UIView", {
     const p = info.view.convertPoint_toCoordinateSpace_(point, info.screen.fixedCoordinateSpace());
     return !!app().systemUIScenesCoordinator().inputUISceneController().pointInScreenFixedCoordinateSpace_isInsideKeyboardContentOnDisplay_(p, info.screen.displayIdentity());
   }) === true],
+  "gestureRecognizer:shouldReceiveTouch:": ["B32@0:8@16@24", (self, orig, g, touch) => safe("touch", () => {
+    const info = swipeInfo(g); if (!info || !swipeMode) return true;
+    const point = touch.locationInView_(info.view);
+    if (swipeMode !== "On the keyboard") return edgePoint(info, point);
+    const p = info.view.convertPoint_toCoordinateSpace_(point, info.screen.fixedCoordinateSpace());
+    return !!app().systemUIScenesCoordinator().inputUISceneController().pointInScreenFixedCoordinateSpace_isInsideKeyboardContentOnDisplay_(p, info.screen.displayIdentity());
+  }) === true],
 });
 
 // Both keyboard and edge swipes use the system gesture window, above the foreground app and its keyboard.

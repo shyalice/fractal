@@ -67,18 +67,27 @@ static void clWait(id op, NSInteger change, int left, void (^take)(id)) {
     NSUInteger generation = clGeneration;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         @try {
-            if (!clEnabled || generation != clGeneration || change != clSeen) return;                                   // something else was copied since
-            if (![op isFinished]) { if (left > 0) clWait(op, change, left - 1, take); else NSLog(@"[ClipLog] the app that copied did not hand it over"); return; }
+            if (!clEnabled || generation != clGeneration || change != clSeen) { [op cancel]; return; }
+            if (![op isFinished]) { if (left > 0) clWait(op, change, left - 1, take); else { [op cancel]; NSLog(@"[ClipLog] the app that copied did not hand it over"); } return; }
             take([op result]); clArrived();
         } @catch (NSException *e) { NSLog(@"[ClipLog] pasteboard: %@", e); }
     });
 }
 static CFAbsoluteTime clAsked;                 // when something was last read: see the hook below
+static void clBeginFetch(id target, SEL sel, id arg, NSInteger change, NSUInteger generation, int left, void (^take)(id)) {
+    if (!clEnabled || generation != clGeneration || change != clSeen) return;
+    if ([clQueue operationCount] >= 3) {
+        if (left > 0) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ clBeginFetch(target, sel, arg, change, generation, left - 1, take); });
+        else NSLog(@"[ClipLog] the clipboard read queue is busy");
+        return;
+    }
+    id op = [[objc_getClass("NSInvocationOperation") alloc] initWithTarget:target selector:sel object:arg]; if (!op) return;
+    clAsked = CFAbsoluteTimeGetCurrent(); [clQueue addOperation:op]; clWait(op, change, 80, take);
+}
 static void clFetch(id target, SEL sel, id arg, void (^take)(id)) {
     if (!clEnabled) return;
     if (!clQueue) { clQueue = [objc_getClass("NSOperationQueue") new]; [clQueue setMaxConcurrentOperationCount:3]; }
-    id op = [[objc_getClass("NSInvocationOperation") alloc] initWithTarget:target selector:sel object:arg]; if (!op) return;
-    clAsked = CFAbsoluteTimeGetCurrent(); [clQueue addOperation:op]; clWait(op, clSeen, 80, take);
+    clBeginFetch(target, sel, arg, clSeen, clGeneration, 80, take);
 }
 static void clTakeText(UIPasteboard *pb) { clFetch(pb, @selector(string), nil, ^(id s) { if ([s length] && [s length] < 100000) clAdd([@{ @"text": [s copy] } mutableCopy]); }); }
 static BOOL clTakeImage(UIPasteboard *pb, NSArray *types) {
@@ -86,6 +95,8 @@ static BOOL clTakeImage(UIPasteboard *pb, NSArray *types) {
     for (NSArray *k in known) {
         if (![types containsObject:k[0]]) continue;
         clFetch(pb, @selector(dataForPasteboardType:), k[0], ^(id data) {
+            unsigned long long bytes = [data length];
+            if (!bytes || bytes > 30000000) { NSLog(@"[ClipLog] image left out (%llu bytes)", bytes); return; }
             NSString *file = [NSString stringWithFormat:@"%.0f.%@", [[NSDate date] timeIntervalSince1970] * 1000, k[1]], *path = [clFolder() stringByAppendingPathComponent:file];
             if (![data length] || ![data writeToFile:path atomically:YES]) { NSLog(@"[ClipLog] no image data"); return; }       // (written by SpringBoard: the bytes do not come through here)
             unsigned long long size = 0; NSString *hash = clHash(path, &size);
@@ -99,7 +110,7 @@ static BOOL clTakeImage(UIPasteboard *pb, NSArray *types) {
 static void clLook(void) {
     if (!clEnabled) return;
     @try {
-        UIPasteboard *pb = [UIPasteboard generalPasteboard]; NSInteger n = pb.changeCount; if (n == clSeen) return; clSeen = n;
+        UIPasteboard *pb = [UIPasteboard generalPasteboard]; NSInteger n = pb.changeCount; if (n == clSeen) return; clSeen = n; [clQueue cancelAllOperations];
         NSArray *types = pb.pasteboardTypes; if (!types.count) return;
         for (NSString *t in types) if ([t hasSuffix:@"ConcealedType"] || [t hasSuffix:@"TransientType"]) return;           // a password manager asks not to keep it
         if (rl_pref_bool(CL, "images") && clTakeImage(pb, types)) return;
@@ -256,6 +267,16 @@ static BOOL clSwipeIsUp(NSUInteger i, long o) {
         id keyboard = [[[UIApplication sharedApplication] systemUIScenesCoordinator] inputUISceneController];
         return [keyboard pointInScreenFixedCoordinateSpace:p isInsideKeyboardContentOnDisplay:[screen displayIdentity]];
     } @catch (NSException *e) { NSLog(@"[ClipLog] swipe: %@", e); return NO; }
+}
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldReceiveTouch:(UITouch *)touch {
+    @try {
+        NSUInteger i = [clSwipes indexOfObjectIdenticalTo:(UISwipeGestureRecognizer *)g]; if (i == NSNotFound || clSwipeMode == 3) return YES;
+        UIScreen *screen = clSwipeScreen(i); UIView *v = g.view; CGPoint point = [touch locationInView:v];
+        if (clSwipeMode != 0) return clEdgePoint(screen, v, point, clOrientation());
+        CGPoint p = [v convertPoint:point toCoordinateSpace:screen.fixedCoordinateSpace];
+        id keyboard = [[[UIApplication sharedApplication] systemUIScenesCoordinator] inputUISceneController];
+        return [keyboard pointInScreenFixedCoordinateSpace:p isInsideKeyboardContentOnDisplay:[screen displayIdentity]];
+    } @catch (NSException *e) { NSLog(@"[ClipLog] touch: %@", e); return NO; }
 }
 - (void)cl_keyboard:(UISwipeGestureRecognizer *)g { @try { if (!clOpen) clShow(); } @catch (NSException *e) { NSLog(@"[ClipLog] keyboard swipe: %@", e); } }
 - (void)cl_swiped:(id)sender { @try { clShow(); } @catch (NSException *e) { NSLog(@"[ClipLog] panel: %@", e); } }
