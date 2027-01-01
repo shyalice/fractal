@@ -9,11 +9,11 @@ const safe = (what, fn) => { try { return fn(); } catch (e) { log(what + ": " + 
 const stored = cls("NSDictionary").dictionaryWithContentsOfFile_(folder + "/history.plist") || {}; let recent = stored.recents || [], kept = stored.favorites || [];
 const pathOf = e => folder + "/" + String(e.file).split("/").pop(), drop = e => { if (e.file) files.removeItemAtPath_error_(pathOf(e), null); };
 const historyQueue = cls("NSOperationQueue").alloc().init(); historyQueue.setMaxConcurrentOperationCount_(1);
-let historyPending = null, historyWrite = null, historySaveTimer = null, historySerial = 0;
+let historySnapshot = null, historyPending = null, historyWrite = null, historySaveTimer = null, historySerial = 0;
 function startHistoryWrite() {
   if (historyWrite || !historyPending) return;
   const data = historyPending; historyPending = null;
-  const temp = folder + "/history." + (++historySerial) + ".partial";
+  const destination = folder + "/history.plist", temp = folder + "/history." + (++historySerial) + ".partial";
   if (!files.createFileAtPath_contents_attributes_(temp, null, null)) { log("the history could not be staged"); return; }
   const handle = cls("NSFileHandle").fileHandleForWritingAtPath_(temp);
   if (!handle) { files.removeItemAtPath_error_(temp, null); log("the history could not be opened"); return; }
@@ -23,23 +23,40 @@ function startHistoryWrite() {
     if (!job.op.isFinished()) { awaitOperation(job, check); return; }
     try {
       handle.closeFile();
-      files.removeItemAtPath_error_(folder + "/history.plist", null);
-      if (!files.moveItemAtPath_toPath_error_(temp, folder + "/history.plist", null)) log("the history could not be committed");
+      files.removeItemAtPath_error_(destination, null);
+      if (!files.moveItemAtPath_toPath_error_(temp, destination, null)) log("the history could not be committed");
     } catch (e) { files.removeItemAtPath_error_(temp, null); log("history: " + e); }
     historyWrite = null; startHistoryWrite();
   }
   awaitOperation(job, check);
 }
 function save() {
-  historyPending = { recents: recent.slice(), favorites: kept.slice() };
+  historySnapshot = { recents: recent.slice(), favorites: kept.slice() };
   if (historySaveTimer) return;
   historySaveTimer = deferClipboard(0.05, () => {
     historySaveTimer = null;
+    const snapshot = historySnapshot;
+    historySnapshot = null;
+    if (!snapshot) return;
     try {
-      const d = cls("NSPropertyListSerialization").dataWithPropertyList_format_options_error_(historyPending, 200, 0, null);
+      const d = cls("NSPropertyListSerialization").dataWithPropertyList_format_options_error_(snapshot, 200, 0, null);
       historyPending = d; startHistoryWrite();
-    } catch (e) { historyPending = null; log("history: " + e); }
+    } catch (e) { historySnapshot = snapshot; log("history: " + e); }
   });
+}
+function pauseHistory() {
+  const dirty = historySnapshot || historyPending || historyWrite;
+  if (historySaveTimer) historySaveTimer();
+  historySaveTimer = null;
+  historyPending = null;
+  const job = historyWrite;
+  historyWrite = null;
+  if (dirty) historySnapshot = { recents: recent.slice(), favorites: kept.slice() };
+  if (!job) return;
+  if (job.cancelTimer) job.cancelTimer();
+  if (job.op) job.op.cancel();
+  historyQueue.addOperation_(operation(job.handle, "closeFile", null));
+  files.removeItemAtPath_error_(job.temp, null);
 }
 function trim() {
   const most = Number(pref("items")) >= 10 ? Number(pref("items")) : 100; let images = 0;
@@ -359,10 +376,12 @@ onSwitch(on => {
     if (lookupTimer) { lookupTimer(); lookupTimer = null; }
     safe("cancel read", cancelRead);
     safe("cancel write", cancelWrite);
+    safe("pause history", pauseHistory);
     safe("clear thumbnails", () => thumbs.removeAllObjects());
     for (const usage of [...pressed].reverse()) safe("release key", () => key(usage, 0));
   } else {
     observe();
+    if (historySnapshot) save();
     safe("pasteboard", () => { seen = board().changeCount(); });
     safe("swipe", () => arrange(true));
   }

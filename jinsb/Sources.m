@@ -13,6 +13,13 @@ static NSString *const kKilledSourceURL = @"https://jinsb.killed.wtf";
 static NSString *const kKilledSourceSeeded = @"killedSourceSeeded";
 static const NSUInteger kMaxIndex = 64 * 1024 * 1024, kMaxPackage = 2 * 1024 * 1024;
 
+static NSMutableDictionary<NSString *, NSArray *> *schema_cache(void) {
+    static NSMutableDictionary *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cache = [NSMutableDictionary dictionary]; });
+    return cache;
+}
+
 static NSString *folder(NSString *name) {
     NSString *base = [NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject stringByAppendingPathComponent:@"sources"];
     NSString *path = name ? [base stringByAppendingPathComponent:name] : base;
@@ -29,7 +36,11 @@ static BOOL valid_id(NSString *s) {
     if (!s.length || s.length > 100 || [s hasPrefix:@"."]) return NO;
     return [s rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_"].invertedSet].location == NSNotFound;
 }
-static void changed(void) { dispatch_async(dispatch_get_main_queue(), ^{ [NSNotificationCenter.defaultCenter postNotificationName:SourcesChanged object:nil]; }); }
+static void changed(void) {
+    NSMutableDictionary *cache = schema_cache();
+    @synchronized (cache) { [cache removeAllObjects]; }
+    dispatch_async(dispatch_get_main_queue(), ^{ [NSNotificationCenter.defaultCenter postNotificationName:SourcesChanged object:nil]; });
+}
 
 // ---------------- the list of sources ----------------
 static NSMutableArray<NSMutableDictionary *> *gSources; static NSObject *gLock;
@@ -276,7 +287,19 @@ void sources_icon(NSDictionary *item, void (^done)(UIImage *)) {
 
 // ---------------- settings ----------------
 NSArray<NSDictionary *> *sources_prefs_schema(NSString *identifier) {
-    NSArray *rows = sources_installed_package(identifier)[@"prefs"]; if (![rows isKindOfClass:NSArray.class] || !rows.count) return nil;
+    if (!identifier.length) return nil;
+    NSDictionary *package = sources_installed_package(identifier);
+    NSMutableDictionary *cache = schema_cache();
+    @synchronized (cache) {
+        NSArray *entry = cache[identifier];
+        if (package && entry[0] == package) return entry[1] == NSNull.null ? nil : entry[1];
+        if (!package) { [cache removeObjectForKey:identifier]; return nil; }
+    }
+    NSArray *rows = package[@"prefs"];
+    if (![rows isKindOfClass:NSArray.class] || !rows.count) {
+        @synchronized (cache) { cache[identifier] = @[package, NSNull.null]; }
+        return nil;
+    }
     NSDictionary *kinds = @{ @"switch": @(PrefSwitch), @"slider": @(PrefSlider), @"text": @(PrefText), @"choice": @(PrefChoice), @"note": @(PrefNote), @"action": @(PrefAction) };
     NSMutableArray *out = [NSMutableArray array];
     for (NSDictionary *r in rows) {
@@ -304,5 +327,7 @@ NSArray<NSDictionary *> *sources_prefs_schema(NSString *identifier) {
         }
         [out addObject:m];
     }
-    return out.count ? out : nil;
+    NSArray *schema = out.count ? [out copy] : nil;
+    @synchronized (cache) { cache[identifier] = @[package, schema ?: NSNull.null]; }
+    return schema;
 }

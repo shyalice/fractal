@@ -111,7 +111,29 @@ static NSDictionary<NSString *, NSArray<NSDictionary *> *> *Schema(void) {
 // a tweak compiled into the app, else a tweak installed from a source (its package lists its settings)
 NSArray<NSDictionary *> *prefs_schema(NSString *tweak) { return !tweak ? nil : Schema()[tweak] ?: sources_prefs_schema(tweak); }
 static NSString *store_key(NSString *tweak, NSString *key) { return [NSString stringWithFormat:@"pref.%@.%@", tweak, key]; }
-static NSDictionary *find(NSString *tweak, NSString *key) { for (NSDictionary *r in prefs_schema(tweak)) if ([r[@"key"] isEqualToString:key]) return r; return nil; }
+static NSDictionary *find(NSString *tweak, NSString *key) {
+    NSArray *schema = prefs_schema(tweak);
+    static NSMutableDictionary<NSString *, NSArray *> *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [NSMutableDictionary dictionary];
+        [NSNotificationCenter.defaultCenter addObserverForName:SourcesChanged object:nil queue:nil usingBlock:^(NSNotification *notification) {
+            @synchronized (cache) { [cache removeAllObjects]; }
+        }];
+    });
+    @synchronized (cache) {
+        if (!schema) { [cache removeObjectForKey:tweak]; return nil; }
+        NSArray *entry = cache[tweak];
+        if (entry[0] == schema) return entry[1][key];
+        NSMutableDictionary *rows = [NSMutableDictionary dictionaryWithCapacity:schema.count];
+        for (NSDictionary *row in schema) {
+            NSString *name = row[@"key"];
+            if (name && !rows[name]) rows[name] = row;
+        }
+        cache[tweak] = @[schema, [rows copy]];
+        return rows[key];
+    }
+}
 
 id prefs_get(NSString *tweak, NSString *key) {
     if (!tweak || !key) return nil;

@@ -201,10 +201,10 @@ static void guard_app(NSString *bundle, int pid) {
 }
 void keep_app_entered(NSString *bundle, int pid) { dispatch_async(rl_tweak_queue(), ^{ @autoreleasepool { [g_guards removeObjectForKey:bundle]; guard_app(bundle, pid); } }); }
 static void keep_going(void) {               // on the tweak queue
-    if (!running() || g_inj_local) return; BOOL apps = keep_is_on(kKeepApps), on = keep_is_on(kKeepRunning); if (on || apps) protect_cards();
+    if (!running() || g_inj_local) { watch_stop(); return; } BOOL apps = keep_is_on(kKeepApps), on = keep_is_on(kKeepRunning); if (on || apps) protect_cards();
     if (apps) app_each_running(^(NSString *b, int pid) { guard_app(b, pid); });
     else { NSDictionary *g = g_guards; g_guards = nil; for (NSString *b in g) @try { [g[b] invalidate]; } @catch (id e) { } }
-    if (!on) { g_kept = NO; rl_gone_clear(); return; }
+    if (!on) { g_kept = NO; watch_stop(); rl_gone_clear(); return; }
     record(^(keep_record *r) { r->wanted = 1; g_rec_boot = boot_id(); g_rec_sb = (int)g_inj_sbpid; });
     plant_return(); g_kept = YES; watch(); if (!listen_here()) return; ask(kHold, 0); ask(kCheck, CHECK_FIRST); forget(kSoon);
 }
@@ -213,7 +213,7 @@ void keep_set(NSString *option, BOOL on) {
     [NSUserDefaults.standardUserDefaults setBool:on forKey:option]; CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication);
     if ([option isEqualToString:kKeepRunning]) {
         if (on) { BOOL u = keep_is_on(@"injectUnsettled"); record(^(keep_record *r) { keep_fresh(r); r->unsettled = u; r->wanted = 0; }); }      // (wanted: once keep_going has seen that they run)
-        else { g_kept = NO; for (NSString *n in @[kHold, kCheck, kSoon]) forget(n); }
+        else { g_kept = NO; watch_stop(); for (NSString *n in @[kHold, kCheck, kSoon]) forget(n); }
     }
     go_on();
 }
