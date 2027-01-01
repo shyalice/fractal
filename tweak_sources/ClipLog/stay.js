@@ -160,7 +160,7 @@ function placeStrip(side) {                      // 0: right, 1: left, -1: none
   strip.setFrame_(fixed([side ? 0 : s[0] - w, Math.round(s[1] * 0.55), w, Math.round(s[1] * 0.35)], s, orientation())); strip.setHidden_(false);
 }
 function arrange(on) { const how = String(pref("open")); safe("keyboard swipe", () => placeSwipe(on && how === "On the keyboard")); safe("strip", () => placeStrip(!on ? -1 : how === "At the right edge" ? 0 : how === "At the left edge" ? 1 : -1)); }
-onPost("com.apple.pasteboard.notify.changed", () => { look(); lookAgain(seen, 0); });       // told of a change: nothing asks all the time
+onPost("com.apple.pasteboard.notify.changed", () => { if (pref("late")) return; look(); lookAgain(seen, 0); });       // told of a change: nothing asks all the time
 onPost("com.34306.cliplog.toggle", () => safe("panel", show));                              // (RealActionButton)
 after(2, () => { if (seen < 0) safe("pasteboard", () => { seen = board().changeCount(); }); arrange(true); }); onPrefs(() => arrange(true));
 onSwitch(on => { if (!on) { open = false; if (window) window.setHidden_(true); } else safe("pasteboard", () => { seen = board().changeCount(); }); arrange(on); });
