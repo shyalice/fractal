@@ -173,10 +173,10 @@ NSString *rl_string(uint64_t rs) {
     if (!rs) return nil; uint64_t t; char *l = rl_scratch(2048, &t); rl_c("strlcpy", 3, t, rs, 2048ull); return [NSString stringWithUTF8String:l];
 }
 
-static NSMutableDictionary *g_selcache, *g_clscache, *g_typecache, *g_layouts, *g_clsproxies, *g_clsbyptr, *g_kinds, *g_exp_r2l;
+static NSMutableDictionary *g_selcache, *g_clscache, *g_typecache, *g_rootedcache, *g_signatures, *g_layouts, *g_clsproxies, *g_clsbyptr, *g_kinds, *g_exp_r2l;
 static NSMapTable *g_proxies, *g_lsel, *g_exp_l2r; static CFMutableSetRef g_pinned; static pthread_mutex_t g_maplock;
 static void caches(void) { static dispatch_once_t once; dispatch_once(&once, ^{ g_selcache = [NSMutableDictionary dictionary]; g_clscache = [NSMutableDictionary dictionary]; g_typecache = [NSMutableDictionary dictionary];
-    g_layouts = [NSMutableDictionary dictionary]; g_clsproxies = [NSMutableDictionary dictionary]; g_clsbyptr = [NSMutableDictionary dictionary]; g_kinds = [NSMutableDictionary dictionary]; g_exp_r2l = [NSMutableDictionary dictionary];
+    g_rootedcache = [NSMutableDictionary dictionary]; g_signatures = [NSMutableDictionary dictionary]; g_layouts = [NSMutableDictionary dictionary]; g_clsproxies = [NSMutableDictionary dictionary]; g_clsbyptr = [NSMutableDictionary dictionary]; g_kinds = [NSMutableDictionary dictionary]; g_exp_r2l = [NSMutableDictionary dictionary];
     g_proxies = [NSMapTable strongToWeakObjectsMapTable]; g_lsel = [NSMapTable strongToStrongObjectsMapTable];
     g_exp_l2r = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsOpaqueMemory | NSPointerFunctionsOpaquePersonality valueOptions:NSPointerFunctionsStrongMemory];
     CFSetCallBacks cb = { 0, kCFTypeSetCallBacks.retain, kCFTypeSetCallBacks.release, NULL, NULL, NULL }; g_pinned = CFSetCreateMutable(NULL, 0, &cb);       // identity, no -hash / -isEqual:
@@ -200,34 +200,51 @@ uint64_t rl_class(const char *name) {
     uint64_t r = rl_c("objc_getClass", 1, rl_cstr(name)); if (r) @synchronized (g_clscache) { g_clscache[@(name)] = @(r); } return r;
 }
 // type encoding of a method of a remote class (instance method of that class object: pass the metaclass for class methods)
-static const char *types_for(uint64_t rcls, SEL sel) {
-    if (!rcls) return NULL; caches(); NSString *key = [NSString stringWithFormat:@"%llx %s", rcls, sel_getName(sel)]; NSString *t;
-    @synchronized (g_typecache) { t = g_typecache[key]; }
+static NSString *types_for(uint64_t rcls, SEL sel) {
+    if (!rcls) return nil; caches(); NSNumber *classKey = @(rcls), *selectorKey = @((uintptr_t)(void *)sel); NSString *t;
+    @synchronized (g_typecache) { t = g_typecache[classKey][selectorKey]; }
     if (!t) { uint64_t m = rl_c("class_getInstanceMethod", 2, rcls, rl_sel(sel_getName(sel))); t = m ? rl_string(rl_c("method_getTypeEncoding", 1, m)) : @"";
-        @synchronized (g_typecache) { if (!g_typecache[key]) g_typecache[key] = t ?: @""; t = g_typecache[key]; } }
-    return t.length ? t.UTF8String : NULL;
+        @synchronized (g_typecache) {
+            NSMutableDictionary *methods = g_typecache[classKey];
+            if (!methods) g_typecache[classKey] = methods = [NSMutableDictionary dictionary];
+            if (!methods[selectorKey]) methods[selectorKey] = t ?: @"";
+            t = methods[selectorKey];
+        } }
+    return t.length ? t : nil;
 }
 // A method the class does not have but the object forwards (UITextField passes setKeyboardType: and the other text
 // input traits on to an object of its own): the object's own signature says how it is called.
 static int rooted_in_nsobject(uint64_t rcls) {       // asked once per class
-    caches(); NSString *key = [NSString stringWithFormat:@"%llx root", rcls]; NSString *known; @synchronized (g_typecache) { known = g_typecache[key]; }
+    caches(); NSNumber *key = @(rcls); NSNumber *known; @synchronized (g_rootedcache) { known = g_rootedcache[key]; }
     if (!known) { uint64_t c = rcls, up; int n = 0; while (n++ < 64 && (up = rl_c("class_getSuperclass", 1, c))) c = up;
-        known = c == rl_class("NSObject") ? @"y" : @"n"; @synchronized (g_typecache) { g_typecache[key] = known; } }
-    return [known isEqualToString:@"y"];
+        known = @(c == rl_class("NSObject")); @synchronized (g_rootedcache) { g_rootedcache[key] = known; } }
+    return known.boolValue;
 }
 // Only for objects under NSObject: an NSProxy without a signature for the method answers both questions below with an
 // exception, and that ends SpringBoard (seen in 1.0.9 when the phone was unlocked with a MilkyWay window open).
-static const char *types_forwarded(uint64_t r, uint64_t rcls, SEL sel) {
-    if (!r || !rcls || !rooted_in_nsobject(rcls)) return NULL; const char *name = sel_getName(sel);
-    if (!(rl_m(r, "respondsToSelector:", 1, rl_sel(name)) & 1)) return NULL;
-    uint64_t sig = rl_m_retained(r, "methodSignatureForSelector:", 1, rl_sel(name)); if (!sig) return NULL;
+static NSString *types_forwarded(uint64_t r, uint64_t rcls, SEL sel) {
+    if (!r || !rcls || !rooted_in_nsobject(rcls)) return nil; const char *name = sel_getName(sel);
+    if (!(rl_m(r, "respondsToSelector:", 1, rl_sel(name)) & 1)) return nil;
+    uint64_t sig = rl_m_retained(r, "methodSignatureForSelector:", 1, rl_sel(name)); if (!sig) return nil;
     NSMutableString *t = [NSMutableString stringWithString:rl_string(rl_m(sig, "methodReturnType", 0)) ?: @""]; uint64_t n = rl_m(sig, "numberOfArguments", 0); int ok = t.length && n >= 2 && n <= 14;
     for (uint64_t i = 0; ok && i < n; i++) { NSString *arg = rl_string(rl_m(sig, "getArgumentTypeAtIndex:", 1, i)); if (arg.length) [t appendString:arg]; else ok = 0; }
-    rl_release_later(sig); if (!ok) return NULL;
-    @synchronized (g_typecache) { g_typecache[[NSString stringWithFormat:@"%llx %s", rcls, name]] = [t copy]; }
+    rl_release_later(sig); if (!ok) return nil;
+    @synchronized (g_typecache) {
+        NSMutableDictionary *methods = g_typecache[@(rcls)];
+        if (!methods) g_typecache[@(rcls)] = methods = [NSMutableDictionary dictionary];
+        methods[@((uintptr_t)(void *)sel)] = [t copy];
+    }
     return types_for(rcls, sel);
 }
-static void types_flush(void) { caches(); @synchronized (g_typecache) { for (NSString *k in g_typecache.allKeys) if (![g_typecache[k] length]) [g_typecache removeObjectForKey:k]; } }      // methods were added: forget the misses
+static void types_flush(void) { caches(); @synchronized (g_typecache) { for (NSMutableDictionary *methods in g_typecache.objectEnumerator) for (NSNumber *k in methods.allKeys) if (![methods[k] length]) [methods removeObjectForKey:k]; } }      // methods were added: forget the misses
+
+static NSMethodSignature *signature_for_types(NSString *types) {
+    if (!types.length) return nil;
+    NSMethodSignature *signature; @synchronized (g_signatures) { signature = g_signatures[types]; }
+    if (signature) return signature;
+    signature = [NSMethodSignature signatureWithObjCTypes:types.UTF8String];
+    @synchronized (g_signatures) { if (!g_signatures[types] && signature) g_signatures[types] = signature; return g_signatures[types]; }
+}
 
 // ---------------- argument layout ----------------
 static const char *skipq(const char *t) { while (*t && strchr("rnNoORV", *t)) t++; return t; }
@@ -259,16 +276,17 @@ static void classify(const char *t, rl_slot *s, int *ngrn, int *nsrn) {
     if (s->kind == RL_FP) { if (*nsrn + s->n > 8) { s->kind = RL_UNSUPPORTED; return; } s->reg = (uint8_t)*nsrn; *nsrn += s->n; }
     else { if (*ngrn + s->n > 8) { s->kind = RL_UNSUPPORTED; return; } s->reg = (uint8_t)*ngrn; *ngrn += s->n; }
 }
-const rl_layout *rl_layout_for(const char *types) {
-    caches(); @synchronized (g_layouts) { NSData *d = g_layouts[@(types)]; if (d) return d.bytes; }
+static const rl_layout *layout_for_types(NSString *types) {
+    @synchronized (g_layouts) { NSData *d = g_layouts[types]; if (d) return d.bytes; }
     NSMutableData *d = [NSMutableData dataWithLength:sizeof(rl_layout)]; rl_layout *l = d.mutableBytes; l->ok = 1;
-    @try { NSMethodSignature *sig = [NSMethodSignature signatureWithObjCTypes:types]; l->nargs = (int)sig.numberOfArguments; int g = 0, v = 0;
+    @try { NSMethodSignature *sig = signature_for_types(types); l->nargs = (int)sig.numberOfArguments; int g = 0, v = 0;
         if (l->nargs > 14) l->ok = 0;
         for (int i = 0; i < l->nargs && l->ok; i++) { classify([sig getArgumentTypeAtIndex:i], &l->arg[i], &g, &v); if (l->arg[i].kind == RL_UNSUPPORTED) l->ok = 0; }
         classify(sig.methodReturnType, &l->ret, NULL, NULL); if (l->ret.kind == RL_UNSUPPORTED) l->ok = 0;
     } @catch (id e) { l->ok = 0; }
-    @synchronized (g_layouts) { if (!g_layouts[@(types)]) g_layouts[@(types)] = d; return [g_layouts[@(types)] bytes]; }
+    @synchronized (g_layouts) { if (!g_layouts[types]) g_layouts[types] = d; return [g_layouts[types] bytes]; }
 }
+const rl_layout *rl_layout_for(const char *types) { caches(); NSString *key = types ? [NSString stringWithUTF8String:types] : nil; return key ? layout_for_types(key) : NULL; }
 int rl_sel_family(const char *s) {
     while (*s == '_') s++; static const char *fam[] = { "alloc", "new", "copy", "mutableCopy", "init" };
     for (int i = 0; i < 5; i++) { size_t n = strlen(fam[i]); if (!strncmp(s, fam[i], n) && !islower((unsigned char)s[n])) return i == 4 ? 2 : 1; }
@@ -504,7 +522,7 @@ uint64_t rl_export(id o, NSMutableArray *owned) { return export_depth(o, owned, 
 // ---------------- calls on behalf of local code ----------------
 void rl_args_out(const rl_layout *L, int first, uint8_t *f, rl_conv *cv) {
     for (int i = first; i < L->nargs; i++) { const rl_slot *s = &L->arg[i]; uint64_t *x = &RL_X(f, s->reg); if (s->kind != RL_INT) continue;
-        if (s->type == '@') *x = rl_export((__bridge id)(void *)*x, cv->owned);
+        if (s->type == '@' && *x) { if (!cv->owned) cv->owned = [NSMutableArray array]; *x = rl_export((__bridge id)(void *)*x, cv->owned); }
         else if (s->type == '#') *x = rl_remote_class((__bridge Class)(void *)*x);
         else if (s->type == ':') *x = *x ? rl_sel(sel_getName((SEL)(void *)*x)) : 0; }
     for (int i = first; i < L->nargs; i++) { const rl_slot *s = &L->arg[i]; uint64_t *x = &RL_X(f, s->reg);         // scratch memory last: the conversions above use it too
@@ -529,7 +547,7 @@ void rl_args_out_done(rl_conv *cv, int ok) {        // what the callee stored th
 void rl_call_from_local(const rl_layout *L, int first, uint64_t fn, uint64_t x0, uint64_t x1, uint64_t supercls, const uint8_t *frame, uint8_t *ret, int fam, id selfobj, const char *what) {
     memset(ret, 0, RL_FRAME); const rl_slot *s = &L->ret; int isobj = s->kind == RL_INT && s->type == '@', e = 0; id result = nil; uint64_t rv = 0; NSString *cstr = nil;
     @autoreleasepool {
-        uint8_t f[RL_FRAME], rr[RL_FRAME] = {0}; memcpy(f, frame, RL_FRAME); rl_conv cv = { [NSMutableArray array] };
+        uint8_t f[RL_FRAME], rr[RL_FRAME] = {0}; memcpy(f, frame, RL_FRAME); rl_conv cv = {0};
         rl_args_out(L, first, f, &cv);
         if (supercls) { uint64_t t; uint64_t *l = rl_scratch(16, &t); l[0] = x0; l[1] = supercls; RL_X(f, 0) = t; } else RL_X(f, 0) = x0;
         if (first >= 2) RL_X(f, 1) = x1;
@@ -609,8 +627,8 @@ static int constraints_refused(SEL sel, uint64_t r, uint64_t rcls, const uint8_t
 }
 static void forward(NSInvocation *inv, id receiver, uint64_t r, uint64_t rcls, uint64_t supercls) {
     static ptrdiff_t off_frame; static dispatch_once_t once; dispatch_once(&once, ^{ off_frame = ivar_getOffset(class_getInstanceVariable(NSInvocation.class, "_frame")); });
-    SEL sel = inv.selector; const char *types = types_for(rcls, sel); const rl_layout *L = types ? rl_layout_for(types) : NULL;
-    if (!L || !L->ok || !r || inv.methodSignature.frameLength != RL_FRAME) { rl_log(@"[BRIDGE] cannot forward %s (%s)", sel_getName(sel), types ?: "no type encoding"); return; }
+    SEL sel = inv.selector; NSString *types = types_for(rcls, sel); const rl_layout *L = types ? layout_for_types(types) : NULL;
+    if (!L || !L->ok || !r || inv.methodSignature.frameLength != RL_FRAME) { rl_log(@"[BRIDGE] cannot forward %s (%s)", sel_getName(sel), types.UTF8String ?: "no type encoding"); return; }
     void *lframe = *(void **)((uint8_t *)(__bridge void *)inv + off_frame); uint8_t f[RL_FRAME], ret[RL_FRAME]; memcpy(f, lframe, RL_FRAME);
     if (constraints_refused(sel, r, rcls, f)) return;
     NSMutableData *sret = nil; if (L->ret.kind == RL_INDIRECT) { sret = [NSMutableData dataWithLength:L->ret.size]; RL_X(f, 8) = (uint64_t)sret.mutableBytes; }
@@ -643,12 +661,12 @@ static id np_alloc(Class c) { static IMP imp; SEL s = sel_registerName("allocWit
 - (uint64_t)rcls { uint64_t r = self.remote; if (r && !_rcls) _rcls = rl_c("object_getClass", 1, r); return _rcls; }
 - (twin_t *)twin { return (_flags & F_SHADOW) ? twin_nearest(object_getClass(self)) : NULL; }
 - (NSMethodSignature *)methodSignatureForSelector:(SEL)sel {
-    const char *t = types_for([self rcls], sel); if (!t && ![self twin]) t = types_forwarded(self.remote, [self rcls], sel);
+    NSString *t = types_for([self rcls], sel); if (!t && ![self twin]) t = types_forwarded(self.remote, [self rcls], sel);
     if (!t) { uint64_t rc = [self rcls]; const char *own = sel_getName(sel);
         static NSMutableSet *said; static dispatch_once_t once; dispatch_once(&once, ^{ said = [NSMutableSet set]; });       // once for a class and a method: a tweak may ask many times a second
         NSString *what = [NSString stringWithFormat:@"%llx %s", rc, own]; @synchronized (said) { if ([said containsObject:what]) return nil; if (said.count < 2000) [said addObject:what]; }
         rl_log(@"[BRIDGE] %@ (class %@%s) has no method %s", self, rc ? rl_string(rl_c("class_getName", 1, rc)) : @"?", rc && !rooted_in_nsobject(rc) ? ", not an NSObject" : "", own); return nil; }
-    return [NSMethodSignature signatureWithObjCTypes:t];
+    return signature_for_types(t);
 }
 // A message that arrives here was not implemented by the tweak class itself, or it is the tweak's [super ...]:
 // both mean "the implementation above the tweak's classes".
@@ -658,11 +676,11 @@ static id np_alloc(Class c) { static IMP imp; SEL s = sel_registerName("allocWit
     if (!t && !rl_remote_class_is_tweak([self rcls])) { IMP imp = rl_local_method([self rcls], inv.selector); if (imp) { [inv invokeUsingIMP:imp]; return; } }
     forward(inv, self, self.remote, [self rcls], t ? twin_top(t)->remote : 0); }
 + (NSMethodSignature *)methodSignatureForSelector:(SEL)sel {
-    twins_load(); twin_t *t = twin_nearest(self); if (!t || twin_make(t)) return nil; const char *ty = types_for(t->rmeta, sel); return ty ? [NSMethodSignature signatureWithObjCTypes:ty] : nil;
+    twins_load(); twin_t *t = twin_nearest(self); if (!t || twin_make(t)) return nil; return signature_for_types(types_for(t->rmeta, sel));
 }
 + (void)forwardInvocation:(NSInvocation *)inv { twin_t *t = twin_nearest(self); if (t && !twin_make(t)) forward(inv, (id)self, t->remote, t->rmeta, twin_top(t)->rmeta); }
-+ (BOOL)respondsToSelector:(SEL)sel { if (class_respondsToSelector(object_getClass((id)self), sel)) return YES; twins_load(); twin_t *t = twin_nearest(self); return t && !twin_make(t) && types_for(t->rmeta, sel) != NULL; }
-+ (BOOL)instancesRespondToSelector:(SEL)sel { if (class_respondsToSelector(self, sel)) return YES; twins_load(); twin_t *t = twin_nearest(self); return t && !twin_make(t) && types_for(t->remote, sel) != NULL; }
++ (BOOL)respondsToSelector:(SEL)sel { if (class_respondsToSelector(object_getClass((id)self), sel)) return YES; twins_load(); twin_t *t = twin_nearest(self); return t && !twin_make(t) && types_for(t->rmeta, sel) != nil; }
++ (BOOL)instancesRespondToSelector:(SEL)sel { if (class_respondsToSelector(self, sel)) return YES; twins_load(); twin_t *t = twin_nearest(self); return t && !twin_make(t) && types_for(t->remote, sel) != nil; }
 - (BOOL)respondsToSelector:(SEL)sel {
     if ((_flags & F_SHADOW) && class_respondsToSelector(object_getClass(self), sel)) return YES;
     uint64_t r = self.remote; if (!r) return NO; if (types_for([self rcls], sel)) return YES;
