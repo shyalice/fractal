@@ -9,6 +9,7 @@
 #include <sys/sysctl.h>
 #import "Inject.h"
 #import "Resident.h"
+#import "Script.h"
 #include <objc/runtime.h>
 #include <pthread.h>
 #include <ptrauth.h>
@@ -38,8 +39,9 @@ void rl_when_app_gone(id target, SEL sel, NSUInteger arg) {
     RLProxy *p = rl_as_proxy(target); uint64_t r = p ? p.remote : 0; if (!r || !sel) return;
     static NSMutableSet *seen; static dispatch_once_t once; dispatch_once(&once, ^{ seen = [NSMutableSet set]; });
     NSString *key = [NSString stringWithFormat:@"%llx %s", r, sel_getName(sel)]; @synchronized (seen) { if ([seen containsObject:key]) return; [seen addObject:key]; }
-    rl_c("objc_retain", 1, r);                // the message must find its target, whatever the tweak does with it
     rl_deadman_message(r, sel_getName(sel), arg);
+    if (sel == @selector(setHidden:)) rl_deadman_note_state(r, "setHidden:", rl_m(r, "isHidden", 0));
+    else if (sel == @selector(setEnabled:)) rl_deadman_note_state(r, "setEnabled:", rl_m(r, "isEnabled", 0));
 }
 
 // Which tweaks run. Every constructor in __DATA,__rl_ctors carries the name of its tweak (tools/tweak_asm.py). The
@@ -77,9 +79,91 @@ void rl_tweak_set(NSString *name, BOOL on) { [NSUserDefaults.standardUserDefault
 // Some of the tweaks in this app are also there as a script, which lives in SpringBoard and goes on without this app
 // (Resident.m). Where it starts, the compiled one does not; where it does not, the compiled one runs as ever.
 static NSMutableSet<NSString *> *gCompiled;         // the names whose constructors have run
-static BOOL stays(NSString *name) { NSString *script = rl_resident_builtin(name); return script && rl_resident_start(name, script); }
+static BOOL stays(NSString *name) {
+    NSString *script = rl_resident_builtin(name);
+    if (!script) return NO;
+    if (rl_resident_start(name, script)) return YES;
+    // Do not install a compiled fallback over an earlier copy that could not be removed.
+    return !rl_resident_stop(name);
+}
+#ifndef RL_APP_ENGINE
+typedef BOOL (^NativeLifecycle)(BOOL);
+static NSMutableDictionary<NSString *, NativeLifecycle> *gNativeLifecycle;
+static NSMutableSet<NSString *> *gNativePaused;
+
+void rl_native_lifecycle(const char *name, NativeLifecycle handler) {
+    if (!name || !handler) return;
+    if (!gNativeLifecycle) {
+        gNativeLifecycle = [NSMutableDictionary dictionary];
+        gNativePaused = [NSMutableSet set];
+    }
+    gNativeLifecycle[@(name)] = [handler copy];
+}
+static BOOL native_set_active(NSString *name, BOOL on) {
+    NativeLifecycle handler = gNativeLifecycle[name];
+    if (!handler) return NO;
+    if (on != [gNativePaused containsObject:name]) return YES;
+    void *owner = (__bridge void *)[gCompiled member:name];
+    if (on) rl_hooks_set_owner_active(owner, YES);
+    @try {
+        if (handler(on)) {
+            if (on) [gNativePaused removeObject:name]; else {
+                [gNativePaused addObject:name]; rl_hooks_set_owner_active(owner, NO);
+            }
+            return YES;
+        }
+    } @catch (id e) { rl_log(@"[TWEAK] %@ lifecycle: %@", name, e); }
+    // A partially activated tweak must still receive the following Stop.
+    if (on) { [gNativePaused removeObject:name]; rl_hooks_set_owner_active(owner, NO); }
+    rl_log(@"[TWEAK] %@ could not %@", name, on ? @"resume" : @"stop");
+    return NO;
+}
+static BOOL builtin_can_resume_on_queue(void) {
+    for (NSString *name in gCompiled) if (!gNativeLifecycle[name]) return NO;
+    for (NSString *name in rl_tweak_names()) {
+        if ([name isEqualToString:@"selftest"] && !g_inj_local) continue;
+        if (rl_tweak_on(name) && ![gCompiled containsObject:name] && !rl_resident_builtin(name)) return NO;
+    }
+    return YES;
+}
+BOOL rl_builtin_tweaks_can_resume(void) {
+    __block BOOL ok;
+    void (^check)(void) = ^{ ok = builtin_can_resume_on_queue(); };
+    if (rl_on_tweak_thread()) check(); else dispatch_sync(rl_tweak_queue(), check);
+    return ok;
+}
+BOOL rl_pause_builtin_tweaks(void) {
+    __block BOOL ok = YES;
+    void (^pause)(void) = ^{
+        for (NSString *name in gCompiled)
+            if (gNativeLifecycle[name] && !native_set_active(name, NO)) ok = NO;
+    };
+    if (rl_on_tweak_thread()) pause(); else dispatch_sync(rl_tweak_queue(), pause);
+    return ok;
+}
+BOOL rl_resume_builtin_tweaks(void) {
+    __block BOOL ok = YES;
+    void (^resume)(void) = ^{
+        if (!builtin_can_resume_on_queue()) { ok = NO; return; }
+        for (NSString *name in rl_tweak_names()) {
+            if ([name isEqualToString:@"selftest"] && !g_inj_local) continue;
+            if ([gCompiled containsObject:name]) {
+                if (!native_set_active(name, rl_tweak_on(name))) { ok = NO; break; }
+            } else if (rl_tweak_on(name) && !stays(name)) { ok = NO; break; }
+        }
+    };
+    if (rl_on_tweak_thread()) resume(); else dispatch_sync(rl_tweak_queue(), resume);
+    return ok;
+}
+#endif
 void rl_tweak_switched(NSString *name, BOOL on) {
-    if (!g_rl_ready || !gCompiled || !rl_tweak_fits(name) || [gCompiled containsObject:name]) return;
+    if (!g_rl_ready || script_runtime_stopped() || !gCompiled || !rl_tweak_fits(name)) return;
+    if ([gCompiled containsObject:name]) {
+#ifndef RL_APP_ENGINE
+        if (gNativeLifecycle[name]) native_set_active(name, on);
+#endif
+        return;
+    }
     if (!on) rl_resident_set_active(name, NO); else if (!stays(name)) rl_log(@"[TWEAK] %@ starts with the next Inject", name);
 }
 
@@ -95,49 +179,108 @@ void rl_tweaks_start(void) {
     if (!g_inj_local) swizzle_file_readers();
     void (^run)(void) = ^{ gCompiled = [NSMutableSet set]; NSMutableSet *there = [NSMutableSet set];
         for (NSString *name in rl_tweak_names()) if (rl_tweak_on(name) && stays(name)) [there addObject:name];
-        for (int i = 0; i < nc; i++) { if (!ctors[i].fn || !ctors[i].name || !rl_tweak_on(@(ctors[i].name)) || [there containsObject:@(ctors[i].name)]) continue; [gCompiled addObject:@(ctors[i].name)];
+        for (int i = 0; i < nc; i++) { if (!ctors[i].fn || !ctors[i].name || !rl_tweak_on(@(ctors[i].name)) || [there containsObject:@(ctors[i].name)]) continue;
+        if (!g_inj_local && !strcmp(ctors[i].name, "selftest")) continue;
+        NSString *name = @(ctors[i].name); [gCompiled addObject:name];
+        void *previous = rl_hook_owner_scope((__bridge void *)[gCompiled member:name]);
         void (*fn)(int, char **, char **) = ptrauth_sign_unauthenticated(ptrauth_strip(ctors[i].fn, ptrauth_key_function_pointer), ptrauth_key_function_pointer, 0);
-        @try { fn(0, NULL, NULL); } @catch (id e) { rl_log(@"[TWEAK] exception in a constructor of %s: %@", ctors[i].name, e); } } };
+        @try { fn(0, NULL, NULL); } @catch (id e) { rl_log(@"[TWEAK] exception in a constructor of %s: %@", ctors[i].name, e); } @finally { rl_hook_owner_scope(previous); } } };
     if ([NSProcessInfo.processInfo.arguments containsObject:@"notweaks"]) { rl_log(@"[TWEAK] launch argument \"notweaks\": constructors not run"); return; }
     if (rl_on_tweak_thread()) run(); else dispatch_sync(rl_tweak_queue(), run);
 }
 
 // ---------------- the tweak's dispatch blocks (RLTweak.h) ----------------
+#ifndef RL_APP_ENGINE
+static _Atomic BOOL gNativeDetached;
+static NSHashTable *gNativeTimers;
+void rl_stop_native_work(void) {
+    gNativeDetached = YES;
+    void (^stop)(void) = ^{
+        for (dispatch_source_t source in gNativeTimers.allObjects) {
+            extern void jinsb_resting_cancel(dispatch_source_t source);
+            jinsb_resting_cancel(source);
+            dispatch_source_cancel(source);
+        }
+        [gNativeTimers removeAllObjects];
+    };
+    if (rl_on_tweak_thread()) stop(); else dispatch_sync(rl_tweak_queue(), stop);
+}
+#endif
 dispatch_block_t rl_guard(dispatch_block_t block) {
     if (!block) return block;
-    return ^{ @try { block(); } @catch (id e) {
+    return ^{
+#ifndef RL_APP_ENGINE
+        if (gNativeDetached) return;
+#endif
+        @try { @autoreleasepool { block(); } } @catch (id e) {
         static _Atomic int n; int k = ++n;
         if (k <= 20 || k % 100 == 0) rl_log(@"[TWEAK] exception in a block of the tweak (number %d, the block was left): %@", k, e); } };
 }
 
 // ---------------- timers and the display ----------------
-// Nothing a timer of a tweak draws can be seen while the display is off: it rests until the display is on again and
-// then runs once at once (battery). tools/tweak_asm.py sends dispatch_source_set_event_handler() here; the tweaks'
-// dispatch sources are all timers.
+// A display wake resumes each deferred timer once, in staggered groups, and lets the normal timer resume afterwards.
 #ifndef RL_APP_ENGINE
 #include <notify.h>
-static _Atomic int g_display_off; static NSMutableDictionary<NSNumber *, dispatch_block_t> *g_resting;
+static _Atomic int g_display_off;
+static NSMutableDictionary<NSNumber *, dispatch_block_t> *g_resting;
+static NSUInteger g_displayGeneration;
+static uint64_t g_wakeUntil;
+static void run_resting(NSNumber *key, dispatch_block_t block, NSUInteger generation, NSUInteger index) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 + MIN(index * 30, 900)) * NSEC_PER_MSEC), rl_tweak_queue(), ^{
+        @synchronized (g_resting) {
+            if (g_display_off || generation != g_displayGeneration || g_resting[key] != block) return;
+            [g_resting removeObjectForKey:key];
+        }
+        block();
+    });
+}
 static void display_watch(void) {
     static dispatch_once_t once; dispatch_once(&once, ^{
         g_resting = [NSMutableDictionary dictionary]; static int token;
-        static int seen_on;         // the state counts only once it has said "on": a device where it cannot be read keeps its timers
-        void (^look)(int) = ^(int t) { uint64_t on = 1; if (notify_get_state(t, &on) != NOTIFY_STATUS_OK) on = 1; if (on) seen_on = 1; g_display_off = !on && seen_on;
-            if (g_display_off) return; NSArray *run; @synchronized (g_resting) { run = g_resting.allValues; [g_resting removeAllObjects]; } for (dispatch_block_t b in run) dispatch_async(rl_tweak_queue(), b); };
+        static int seen_on;
+        void (^look)(int) = ^(int t) {
+            uint64_t on = 1; if (notify_get_state(t, &on) != NOTIFY_STATUS_OK) on = 1;
+            @synchronized (g_resting) {
+                if (on) seen_on = 1;
+                BOOL off = !on && seen_on;
+                if (off == g_display_off) return;
+                g_display_off = off; g_displayGeneration++;
+                if (off) return;
+                g_wakeUntil = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 250 * NSEC_PER_MSEC;
+                NSUInteger index = 0;
+                for (NSNumber *key in g_resting) run_resting(key, g_resting[key], g_displayGeneration, index++);
+                rl_log(@"[TWEAK] display awake; %lu deferred timer(s)", (unsigned long)g_resting.count);
+            }
+        };
         if (notify_register_dispatch("com.apple.iokit.hid.displayStatus", &token, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), look) == NOTIFY_STATUS_OK) look(token);
-        rl_log(@"[TWEAK] timers rest while the display is off: %s", seen_on ? "yes" : "display state not readable");
     });
 }
 dispatch_block_t jinsb_resting(dispatch_source_t source, dispatch_block_t block) {
-    display_watch(); NSNumber *k = @((uint64_t)(__bridge const void *)source); __weak dispatch_source_t weak = source;
-    dispatch_block_t late = ^{ dispatch_source_t s = weak; if (s && !dispatch_source_testcancel(s)) block(); };
-    return ^{ if (g_display_off) { @synchronized (g_resting) { g_resting[k] = late; } if (g_display_off) return; @synchronized (g_resting) { [g_resting removeObjectForKey:k]; } } block(); };
+    display_watch(); NSNumber *key = @((uint64_t)(__bridge const void *)source); __weak dispatch_source_t weak = source;
+    dispatch_block_t late = ^{ dispatch_source_t s = weak; if (s && !dispatch_source_testcancel(s)) @autoreleasepool { block(); } };
+    return ^{
+        @synchronized (g_resting) {
+            if (g_resting[key]) return;
+            if (g_display_off) { g_resting[key] = late; return; }
+            if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < g_wakeUntil) {
+                g_resting[key] = late; run_resting(key, late, g_displayGeneration, g_resting.count - 1); return;
+            }
+        }
+        @autoreleasepool { block(); }
+    };
 }
 void jinsb_resting_cancel(dispatch_source_t source) {
     if (!source || !g_resting) return;
     NSNumber *k = @((uint64_t)(__bridge const void *)source);
     @synchronized (g_resting) { [g_resting removeObjectForKey:k]; }
 }
-void jinsb_timer_handler(dispatch_source_t source, dispatch_block_t block) { dispatch_source_set_event_handler(source, block ? jinsb_resting(source, block) : nil); }
+void jinsb_timer_handler(dispatch_source_t source, dispatch_block_t block) {
+    if (!gNativeTimers) gNativeTimers = [NSHashTable weakObjectsHashTable];
+    if (gNativeDetached) { dispatch_source_cancel(source); return; }
+    if (block) [gNativeTimers addObject:source];
+    else [gNativeTimers removeObject:source];
+    dispatch_source_set_event_handler(source, block ? jinsb_resting(source, block) : nil);
+}
 #endif
 
 // ---------------- classes ----------------

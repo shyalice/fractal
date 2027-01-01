@@ -53,6 +53,10 @@ double rl_pref_double(const char *tweak, const char *key);
 NSString *rl_pref_string(const char *tweak, const char *key);
 int rl_pref_choice(const char *tweak, const char *key);          // position among the options of a choice
 void rl_pref_changed(const char *tweak, void (^handler)(void));
+// A constructor installs its hooks once, then registers a repeatable enable/disable handler.
+void rl_native_lifecycle(const char *tweak, BOOL (^handler)(BOOL enabled));
+void *rl_hook_owner_scope(void *owner);
+void rl_hooks_set_owner_active(void *owner, BOOL active);
 // A pointer that SpringBoard gave as plain data (a CGColor, a CGImage, ...) as an object that stands for it here. Needed
 // before such a pointer goes into an array or is kept: as it is, it is an address in SpringBoard, not an object.
 id rl_object_for_pointer(const void *remote);

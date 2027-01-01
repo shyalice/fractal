@@ -31,6 +31,7 @@
 - (instancetype)initWithContentView:(UIView *)contentView identifier:(NSString *)identifier scene:(FBScene *)scene;
 - (void)updateContentViewFrame:(CGRect)frame;
 - (void)updateLayers;
+- (void)closeButtonAction:(id)sender;
 - (NSUInteger)contentViewOrientation;
 - (BOOL)contentIsCounterRotated;
 - (BOOL)applyHostOrientation;
@@ -38,3 +39,5 @@
 - (CGRect)contentViewFrame;
 
 @end
+
+void mw_windowDidClose(NSString *bundleID);

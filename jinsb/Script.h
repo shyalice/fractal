@@ -15,8 +15,13 @@ void script_set_active(NSString *identifier, BOOL active);
 BOOL script_is_running(NSString *identifier);
 BOOL script_is_loaded(NSString *identifier);          // started in this run, on or off: its code stays until jinsb is closed
 void script_set_runtime_stopped(BOOL stopped);
+BOOL script_runtime_stopped(void);
 void script_deactivate_all(void);
 BOOL script_reload_all(void);
-BOOL script_kill_all(void);
+BOOL script_kill_all(BOOL detach);
+#ifndef RL_APP_ENGINE
+BOOL script_can_resume(void);
+BOOL script_resume_all(void);
+#endif
 // Runs a line of JavaScript in a scratch tweak named "console" (dev command "js") and returns the result as text.
 NSString *script_eval(NSString *code);

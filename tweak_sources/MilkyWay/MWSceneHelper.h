@@ -7,6 +7,7 @@
 + (void)wakeUpScene:(NSString *)identifier;
 + (void)sleepScene:(NSString *)identifier;
 + (void)startKeepAliveForBundleID:(NSString *)bundleID;
++ (void)stopAllKeepAlive;
 + (void)stopKeepAliveForBundleID:(NSString *)bundleID;
 + (void)setSceneForeground:(FBScene *)scene foreground:(BOOL)fg;
 

@@ -68,6 +68,12 @@ void     rl_tweaks_start(void);                          // TweakRT.m: class ref
 dispatch_queue_t rl_tweak_queue(void);                   // the serial queue all tweak code runs on (not the main queue)
 int      rl_on_tweak_thread(void);
 NSArray<NSString *> *rl_tweak_names(void);               // the tweaks compiled into this app
+#ifndef RL_APP_ENGINE
+BOOL     rl_builtin_tweaks_can_resume(void);
+BOOL     rl_pause_builtin_tweaks(void);
+void     rl_stop_native_work(void);
+BOOL     rl_resume_builtin_tweaks(void);
+#endif
 int      rl_device_is_duo(void);                         // the two-display iPhone
 BOOL     rl_device_fits(NSString *only);                 // nil, "duo" or "bar"
 BOOL     rl_tweak_fits(NSString *name);                  // a compiled tweak that is for this device
@@ -94,6 +100,8 @@ void rl_hooks_install_pending(void);
 BOOL rl_hooks_wait_quiet(void);
 BOOL rl_hooks_remove_all(void);              // SpringBoard back to stock: hooks out, tweak windows hidden
 void rl_hooks_remove_owner(void *owner);
+void rl_hooks_set_owner_active(void *owner, BOOL active);
+void *rl_hook_owner_scope(void *owner);
 void *rl_hook_thread_main(void *unused);
 NSString *rl_hook_stats(void);               // "selector=calls ..." of all hooks
 // a method of a class in the target whose implementation is the local function `imp` (a tweak class's method, %new).
@@ -113,6 +121,7 @@ id   rl_block_import(uint64_t remote_block, int owned);   // a local block that 
 void rl_deadman_message(uint64_t target, const char *selector, uint64_t arg);   // sent by SpringBoard itself when this app is gone
 uint64_t rl_deadman_message_owned(uint64_t target, const char *selector, uint64_t arg, void *owner);
 void rl_deadman_cancel(uint64_t handle, void *owner);
+void rl_deadman_note_state(uint64_t target, const char *selector, uint64_t value);
 void rl_deadman_remove_owner(void *owner);
 int  rl_gone_message(uint32_t pause_us, uint64_t target, const char *selector, uint64_t arg0, uint64_t arg1);   // the same, but never while this app still runs; 0 = planted
 void rl_gone_clear(void);                    // takes those messages back

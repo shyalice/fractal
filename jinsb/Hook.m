@@ -67,8 +67,10 @@ typedef struct { mach_msg_header_t h; NDR_record_t ndr; kern_return_t ret; int32
 // One entry per fault address: a hook (MSHookMessageEx), a method whose implementation is local code (a method of a
 // tweak class's twin, %new), or a block handed to SpringBoard.
 enum { E_HOOK, E_METHOD, E_BLOCK };
-typedef struct { uint8_t kind, meta, installed, fam, live; int stub, hits, off_main, slot, gk; char cname[64], sel[768], types[224]; IMP repl; rl_generic_hook gfn; void *gctx, *owner; uint64_t rcls, rsel, alias, orig, rmethod, fimp; const rl_layout *lay;
-                 __unsafe_unretained id clsobj; void *blk; uint64_t pred; int parg; volatile int pon; } rl_ent;      // pred: a filter (rl_hook_filter)
+typedef struct { uint8_t kind, meta, installed, fam, live, retired; int stub, hits, off_main, slot, gk; char cname[64], sel[768], types[224]; IMP repl; rl_generic_hook gfn; void *gctx, *owner; uint64_t rcls, rsel, alias, orig, rmethod, fimp; const rl_layout *lay;
+                 __unsafe_unretained id clsobj; void *blk; uint64_t pred; int parg; volatile int pon, passthrough; } rl_ent;      // pred: a filter (rl_hook_filter)
+static _Thread_local void *g_hook_owner_scope;
+void *rl_hook_owner_scope(void *owner) { void *old = g_hook_owner_scope; g_hook_owner_scope = owner; return old; }
 static rl_ent *g_ent; static int g_nent, g_nstub, g_stub_ent[RL_MAXSTUB], g_armed = 1; static pthread_mutex_t g_entlock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t g_owner; static int g_depth; static rstate g_entry[MAXDEPTH + 1];
 static xmsg g_cur; static int g_have;                   // the exception SpringBoard's main thread is waiting in
@@ -228,6 +230,16 @@ static int hook_of(const xmsg *m) {     // index of the entry an exception belon
     return -2;
 }
 
+static BOOL bypass_hook(int index) {
+    rl_ent *h = &g_ent[index];
+    if (h->kind != E_HOOK || !__atomic_load_n(&h->passthrough, __ATOMIC_ACQUIRE) || !h->orig) return NO;
+    rstate st = g_cur.st; uint32_t flags = st.flags;
+    st.pc = sg(h->orig & USTRIP, flags, 0);
+    st.lr = sg(st.lr & USTRIP, flags, 1);
+    st.flags = inj_state_flags(flags);
+    mkrep(&g_reply, KERN_SUCCESS, &st); g_reply_pending = 1;
+    return YES;
+}
 static void handle_hook(int idx); static int gate_set(int k, uint64_t target);
 // g_owner = the local thread that is running hook code right now; it alone drives the parked SpringBoard thread
 int rl_parked(void) { return g_depth > 0 && pthread_equal(pthread_self(), g_owner); }
@@ -254,7 +266,7 @@ int rl_parked_call(uint64_t fn, const void *frame, uint32_t flen, void *ret) {
             rl_log(@"[HOOK] SpringBoard ran on by itself during a call: this hook is given up"); g_lost = d; return -1; }
         if (r == 1) { if (g_pb_waiters) usleep(2000); if (++waited >= 240) { rl_log(@"[HOOK] a call on the parked thread did not return within 2 minutes"); return -1; } continue; }
         int i = hook_of(&g_cur); if (i == -1) break;
-        if (i >= 0) { handle_hook(i); send = g_reply_pending ? &g_reply : NULL; g_reply_pending = 0; continue; }
+        if (i >= 0) { if (!bypass_hook(i)) handle_hook(i); send = g_reply_pending ? &g_reply : NULL; g_reply_pending = 0; continue; }
         rl_log(@"[HOOK] SpringBoard crashed inside a call (exception %d at 0x%llx) - passing it on", g_cur.exc, g_cur.code[1]);
         mkrep(&g_reply, KERN_FAILURE, NULL); xchg(&g_reply, 100); return -1;
     }
@@ -390,7 +402,7 @@ void *rl_hook_thread_main(void *unused) {
         fails = 0; if (r) { if (g_pb_waiters) usleep(2000); continue; }
         if (g_frozen) continue;                 // (self test: the exception stays unanswered, as if this app had been killed right now)
         int i = hook_of(&g_cur);
-        if (i >= 0) { run_hook(i); continue; }
+        if (i >= 0) { if (!bypass_hook(i)) run_hook(i); continue; }
         if (i == -1) { int d = 0; for (int k = 1; k <= MAXDEPTH; k++) if (g_retk[k] && g_st[g_retk[k] - 1].slot == (uint64_t)g_cur.code[1]) d = k;       // the late return of a call that was given up: on to the caller
             if (d) { rstate st = g_cur.st; uint32_t fl = st.flags; st.pc = sg(g_rettgt[d], fl, 0); st.lr = sg(st.lr & USTRIP, fl, 1); st.flags = inj_state_flags(fl); mkrep(&g_reply, KERN_SUCCESS, &st); g_reply_pending = 1; continue; } }
         rl_log(@"[HOOK] exception %d (codes 0x%llx 0x%llx) on SpringBoard's main thread is not a hook - passing it on", g_cur.exc, g_cur.code[0], g_cur.code[1]);
@@ -570,7 +582,7 @@ static int gate_set(int k, uint64_t target) { uint64_t v = inj_sign(1, target & 
 // This app pushes the timer's deadline 4 s ahead every second; back after a pause it closes the gate again.
 // rl_hooks_remove_all() runs the same list on purpose.
 static uint64_t g_dm_sig, g_dm_list, g_dm_after, g_dm_master, g_dm_timer; static pthread_t g_dm_thread; static pthread_mutex_t g_dmlock = PTHREAD_MUTEX_INITIALIZER;
-typedef struct { uint64_t id, target, arg, list_inv; void *owner; char sel[40]; } dm_msg; static dm_msg g_dm_msgs[512]; static int g_dm_nmsgs; static uint64_t g_dm_next_id = 1;
+typedef struct { uint64_t id, target, arg, restore, list_inv; void *owner; char sel[40]; } dm_msg; static dm_msg g_dm_msgs[512]; static int g_dm_nmsgs; static uint64_t g_dm_next_id = 1;
 typedef struct { int ent, busy; void *local; double last; uint64_t live; } blk_slot;
 static blk_slot g_bs[BLK_MAX]; static pthread_mutex_t g_blklock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t mkinv(const uint64_t a[8]) {
@@ -581,11 +593,20 @@ static uint64_t mkinv(const uint64_t a[8]) {
 static uint64_t pb(const char *fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
     uint64_t a[8] = { a0, a1, a2, a3 }; __atomic_add_fetch(&g_pb_waiters, 1, __ATOMIC_SEQ_CST); uint64_t r = pump_callv(&g_pumpB, pump_fn(fn), a, 0); __atomic_sub_fetch(&g_pb_waiters, 1, __ATOMIC_SEQ_CST); return r;
 }
-static void rearm_all(void) {       // the gate is closed again, the tweak's windows come back
+static void rearm_all(void) {       // the gate is closed again, and the previous visibility is restored
     for (int i = 0; i < g_ngot; i++) pb("mprotect", g_gotpage[i], 0x4000, 0, 0);
     g_dm_gen++; *(volatile uint8_t *)(g_pumpB.L + DM_MARK) = 0;
-    for (int i = 0; i < g_dm_nmsgs; i++) if (!strcmp(g_dm_msgs[i].sel, "setHidden:")) rl_m(g_dm_msgs[i].target, "setHidden:", 1, (uint64_t)!g_dm_msgs[i].arg);
     g_armed = 1;
+    unsigned generation = g_dm_gen;
+    dispatch_async(rl_tweak_queue(), ^{
+        if (!g_armed || generation != g_dm_gen) return;
+        dm_msg messages[512]; int count;
+        pthread_mutex_lock(&g_dmlock); count = g_dm_nmsgs; memcpy(messages, g_dm_msgs, count * sizeof(*messages)); pthread_mutex_unlock(&g_dmlock);
+        for (int i = 0; i < count; i++) {
+            dm_msg *m = &messages[i];
+            if (m->restore != m->arg && (!strcmp(m->sel, "setHidden:") || !strcmp(m->sel, "setEnabled:"))) rl_m(m->target, m->sel, 1, m->restore);
+        }
+    });
 }
 // The heartbeat goes through the background pump: it must not depend on SpringBoard's main thread, which may be
 // waiting in a hook at that moment.
@@ -595,6 +616,9 @@ static void *deadman_main(void *unused) {
     // was not running (the app was held back, or the device slept), or it had to wait for the background pump.
     double up_prev = 0, all_prev = 0;
     for (;;) {
+#ifdef RL_APP_ENGINE
+        if (!inj_target_alive()) return NULL;
+#endif
         if (g_frozen) { usleep(100000); up_prev = 0; continue; }
         double up0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
         pb("dispatch_source_set_timer", g_dm_timer, (uint64_t)dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), ~0ull, 0);
@@ -612,10 +636,26 @@ static int list_call(uint64_t list, const char *fn, uint64_t a0, uint64_t a1, ui
     uint64_t a[8] = { a0, a1, a2, a3, a4, a5, a6, 0 }, inner = mkinv(a), b[8] = { inner, rl_sel("invokeUsingIMP:"), rl_fn(fn) }, w = inner ? mkinv(b) : 0; if (!w) return -1;      // `inner` stays retained: an invocation does not keep its arguments
     rl_m(list, "addObject:", 1, w); rl_release_later(w); return 0;
 }
-static uint64_t dm_add_call(const char *fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
-    uint64_t a[8] = { a0, a1, a2, 0 }, inner = mkinv(a), b[8] = { inner, rl_sel("invokeUsingIMP:"), rl_fn(fn) }, w = inner ? mkinv(b) : 0;
-    if (!w) return 0;
-    rl_m(g_dm_list, "addObject:", 1, w); rl_release_later(w); return w;
+// These per-tweak messages are removable. Use real signatures so their invocations retain their targets,
+// and Foundation's main-thread scheduling retains the inner invocation until it has been dispatched.
+static uint64_t dm_invocation(uint64_t target, const char *name, const uint64_t *args, int count) {
+    uint64_t sel = rl_sel(name), cls = rl_c("object_getClass", 1, target);
+    uint64_t method = rl_c("class_getInstanceMethod", 2, cls, sel);
+    uint64_t types = method ? rl_c("method_getTypeEncoding", 1, method) : 0;
+    uint64_t sig = types ? rl_m_retained(rl_class("NSMethodSignature"), "signatureWithObjCTypes:", 1, types) : 0;
+    if (!sig) return 0;
+    uint64_t inv = rl_m_retained(rl_class("NSInvocation"), "invocationWithMethodSignature:", 1, sig);
+    uint64_t nargs = rl_m(sig, "numberOfArguments", 0);
+    rl_release_later(sig);
+    if (!inv || nargs < 2 || nargs > (uint64_t)count + 2) { rl_release_later(inv); return 0; }
+    rl_m(inv, "setTarget:", 1, target);
+    rl_m(inv, "setSelector:", 1, sel);
+    for (uint64_t i = 2; i < nargs; i++) {
+        uint64_t remote, *local = rl_scratch(8, &remote); *local = args[i - 2];
+        rl_m(inv, "setArgument:atIndex:", 2, remote, i);
+    }
+    rl_m(inv, "retainArguments", 0);
+    return inv;
 }
 #define dm_call(...) list_call(g_dm_list, __VA_ARGS__)
 static int deadman_setup(void) {
@@ -660,18 +700,40 @@ static int deadman_setup(void) {
     } while (0);
     pthread_mutex_unlock(&g_dmlock); return e;
 }
+void rl_deadman_note_state(uint64_t target, const char *sel, uint64_t value) {
+    if (!target || (strcmp(sel, "setHidden:") && strcmp(sel, "setEnabled:"))) return;
+    pthread_mutex_lock(&g_dmlock);
+    for (int i = 0; i < g_dm_nmsgs; i++)
+        if (g_dm_msgs[i].target == target && !strcmp(g_dm_msgs[i].sel, sel)) g_dm_msgs[i].restore = value & 1;
+    pthread_mutex_unlock(&g_dmlock);
+}
+
 uint64_t rl_deadman_message_owned(uint64_t target, const char *sel, uint64_t arg, void *owner) {
     if (!target || !sel || deadman_setup()) return 0;
-    uint64_t a[8] = { target, rl_sel(sel), arg }, inv = mkinv(a);
+    pthread_mutex_lock(&g_dmlock);
+    for (int i = 0; i < g_dm_nmsgs; i++) {
+        dm_msg *m = &g_dm_msgs[i];
+        if (m->target == target && m->owner == owner && m->arg == arg && !strcmp(m->sel, sel)) {
+            uint64_t handle = m->id; pthread_mutex_unlock(&g_dmlock); return handle;
+        }
+    }
+    BOOL full = g_dm_nmsgs >= 512;
+    pthread_mutex_unlock(&g_dmlock);
+    if (full) return 0;
+    uint64_t inv = dm_invocation(target, sel, &arg, 1);
     if (!inv) return 0;
-    uint64_t outer = dm_add_call("dispatch_async_f", pump_sym("_dispatch_main_q"), inv, g_pump_sign(inj_there((uint64_t)class_getMethodImplementation(NSInvocation.class, @selector(invoke)) & USTRIP)), 0);
+    uint64_t args[] = { rl_sel("invoke"), 0, 0 };
+    uint64_t outer = dm_invocation(inv, "performSelectorOnMainThread:withObject:waitUntilDone:", args, 3);
+    rl_release_later(inv);
     if (!outer) return 0;
+    rl_m(g_dm_list, "addObject:", 1, outer);
+    rl_release_later(outer);
     uint64_t id = 0;
     pthread_mutex_lock(&g_dmlock);
     if (g_dm_nmsgs < 512) {
         dm_msg *m = &g_dm_msgs[g_dm_nmsgs++];
         id = g_dm_next_id++; if (!id) id = g_dm_next_id++;
-        m->id = id; m->target = target; m->arg = arg; m->list_inv = outer; m->owner = owner; strlcpy(m->sel, sel, sizeof m->sel);
+        m->id = id; m->target = target; m->arg = arg; m->restore = arg; m->list_inv = outer; m->owner = owner; strlcpy(m->sel, sel, sizeof m->sel);
     }
     pthread_mutex_unlock(&g_dmlock);
     if (!id) { rl_m(g_dm_list, "removeObject:", 1, outer); return 0; }
@@ -835,7 +897,7 @@ int rl_method_add(uint64_t rcls, const char *cname, SEL sel, IMP imp, const char
     return 0;
 }
 void rl_hooks_install_pending(void) {
-    ents(); int ok = 0, n = 0; for (int i = 0; i < g_nent; i++) if (g_ent[i].kind == E_HOOK) { n++; if (!install(i)) ok++; }
+    ents(); int ok = 0, n = 0; for (int i = 0; i < g_nent; i++) if (g_ent[i].kind == E_HOOK && !g_ent[i].retired) { n++; if (!install(i)) ok++; }
     if (!g_armed) rearm_all();
     if (n) rl_log(@"[HOOK] %d of %d hooks installed", ok, n);
 }
@@ -864,22 +926,39 @@ BOOL rl_hooks_remove_all(void) {
 void rl_hook_set_entry_owner(int entry, void *owner) {
     if (entry >= 0 && entry < g_nent && g_ent[entry].live) g_ent[entry].owner = owner;
 }
+void rl_hooks_set_owner_active(void *owner, BOOL active) {
+    if (!owner || !g_ent) return;
+    for (int i = 0; i < g_nent; i++) {
+        rl_ent *h = &g_ent[i];
+        if (h->live && h->owner == owner && h->kind == E_HOOK && !h->retired && !h->pred)
+            __atomic_store_n(&h->passthrough, !active, __ATOMIC_RELEASE);
+    }
+}
 void rl_hooks_remove_owner(void *owner) {
     if (!owner) return;
     ents(); int removed = 0;
     for (int i = g_nent - 1; i >= 0; i--) {
         rl_ent *h = &g_ent[i]; if (!h->live || h->owner != owner) continue;
-        if (g_rl_ready && h->installed && h->rcls && h->rsel && h->orig) rl_c("class_replaceMethod", 4, h->rcls, h->rsel, h->orig, rl_cstr(h->types));
-        if (h->gk >= 0 && h->gk < g_nst) { if (h->orig) gate_set(h->gk, h->orig); g_st[h->gk].slot = 0; g_st[h->gk].ent = -1; g_st[h->gk].used = 0; }
+        // Another hook may have saved our IMP as its original. Keep this gate address and its original
+        // permanently valid, even after the owning script context is destroyed.
+        __atomic_store_n(&h->passthrough, 1, __ATOMIC_RELEASE);
+        if (g_rl_ready && h->rcls && h->rsel && h->orig && h->fimp) {
+            uint64_t current = rl_c("class_getMethodImplementation", 2, h->rcls, h->rsel);
+            if ((current & USTRIP) == (h->fimp & USTRIP))
+                rl_c("class_replaceMethod", 4, h->rcls, h->rsel, h->orig, rl_cstr(h->types));
+        }
+        if (h->gk >= 0 && h->orig) gate_set(h->gk, h->orig);
         if (h->stub >= 0 && h->stub < RL_MAXSTUB) g_stub_ent[h->stub] = -1;
-        memset(h, 0, sizeof *h); h->gk = -1; h->stub = -1; removed++;
+        h->stub = -1; h->retired = 1; h->installed = 0; h->owner = NULL; h->gctx = NULL; h->gfn = NULL;
+        h->pred = 0; h->repl = NULL;
+        removed++;
     }
-    if (removed) rl_log(@"[HOOK] removed %d owned hook entr%@", removed, removed == 1 ? @"y" : @"ies");
+    if (removed) rl_log(@"[HOOK] stopped %d owned hook entr%@ (originals remain callable)", removed, removed == 1 ? @"y" : @"ies");
 }
 void MSHookMessageEx(Class cls, SEL sel, IMP imp, IMP *result) {
     ents(); if (result) *result = NULL;
     if (!cls || !sel || !imp) { rl_log(@"[HOOK] %s: class not found in SpringBoard - hook skipped", sel ? sel_getName(sel) : "?"); return; }
-    int i = ent_new(); if (i < 0) return; rl_ent *h = &g_ent[i]; h->kind = E_HOOK; h->clsobj = (id)cls; h->repl = imp; strlcpy(h->sel, sel_getName(sel), sizeof h->sel); h->fam = (uint8_t)rl_sel_family(h->sel);
+    int i = ent_new(); if (i < 0) return; rl_ent *h = &g_ent[i]; h->kind = E_HOOK; h->owner = g_hook_owner_scope; h->clsobj = (id)cls; h->repl = imp; strlcpy(h->sel, sel_getName(sel), sizeof h->sel); h->fam = (uint8_t)rl_sel_family(h->sel);
     if (result) { pthread_mutex_lock(&g_entlock); for (int k = 0; k < RL_MAXSTUB; k++) if (g_stub_ent[k] < 0) { h->stub = k; g_stub_ent[k] = i; if (k >= g_nstub) g_nstub = k + 1; *result = (IMP)g_stubs[k]; break; } pthread_mutex_unlock(&g_entlock);
         if (h->stub < 0) rl_log(@"[HOOK] %s: no %%orig trampoline left (more than %d hooks with %%orig)", h->sel, RL_MAXSTUB); }
     if (g_rl_ready) install(i);

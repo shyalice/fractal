@@ -24,10 +24,13 @@
 #include <sys/utsname.h>
 #include <sys/mman.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 
 #define MEMORY 0x100000u                      // resident.js: slots, guards, cells, names
-#define LARGEST 0x30000u                      // a script beyond that does not fit through the bridge at once: Script.m's engine takes it
-static uint64_t g_ctx; static int g_failed;   // the JSContext in the target. Everything here happens on the tweak queue, ...
+#define LARGEST 0x30000u
+#define PART 0x8000u                          // UTF-16 units, small enough even with JSON escaping
+#define MOST 0x200000u                        // maximum supported package size
+static uint64_t g_ctx; static int g_failed; static atomic_bool g_incompatible;   // the JSContext in the target. Everything here happens on the tweak queue, ...
 static void on_queue(void (^block)(void)) { if (rl_on_tweak_thread()) block(); else dispatch_sync(rl_tweak_queue(), block); }
 static void later(void (^block)(void)) { if (rl_on_tweak_thread()) block(); else dispatch_async(rl_tweak_queue(), block); }      // an app that sleeps does not answer: whoever switches one of its tweaks must not wait for that
 static NSMutableDictionary<NSString *, NSNumber *> *tweaks(void) { static NSMutableDictionary *d; static dispatch_once_t once; dispatch_once(&once, ^{ d = [NSMutableDictionary dictionary]; }); return d; }
@@ -51,7 +54,16 @@ static void drain(void) { NSString *l = js(@"__jinsb.log()"); if (l.length) for 
 static void drain_from_now_on(void) {         // what the tweaks log later on is fetched now and then
 #ifndef RL_APP_ENGINE                        // (not from an app: it may sleep, and the queue would stand still until it wakes)
     static dispatch_source_t t; if (t) return; t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, rl_tweak_queue());
-    dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), 10 * NSEC_PER_SEC, 2 * NSEC_PER_SEC); dispatch_block_t turn = ^{ @autoreleasepool { if (g_ctx && g_rl_ready && inj_target_alive()) drain(); } };
+    dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), 20 * NSEC_PER_SEC, 4 * NSEC_PER_SEC);
+    dispatch_block_t turn = ^{ @autoreleasepool {
+        if (!g_ctx || !g_rl_ready) return;
+        NSMutableDictionary *known = tweaks();
+        BOOL active = NO;
+        @synchronized (known) {
+            for (NSNumber *state in known.objectEnumerator) if (state.boolValue) { active = YES; break; }
+        }
+        if (active && inj_target_alive()) drain();
+    } };
     extern dispatch_block_t jinsb_resting(dispatch_source_t source, dispatch_block_t block); turn = jinsb_resting(t, turn);        // (rests while the display is off)
     dispatch_source_set_event_handler(t, turn); dispatch_resume(t);
 #endif
@@ -130,19 +142,36 @@ static const char *build(void) {              // NULL = g_ctx is ready
     rl_c("objc_setAssociatedObject", 4, rl_class("NSInvocation"), key(), scripts, 1ull /* retained */); return NULL;
 }
 static BOOL ready(BOOL make) {
+    if (g_incompatible) return NO;
     if (g_ctx) return YES; if (!g_rl_ready || g_inj_local || g_failed) return NO;
     uint64_t there = rl_class("NSInvocation") ? rl_c("objc_getAssociatedObject", 2, rl_class("NSInvocation"), key()) : 0;
     if (there) {
-        g_ctx = there; NSString *v = js(@"String(__jinsb.build)"), *l = js(@"__jinsb.list()"); NSArray *list = l ? [NSJSONSerialization JSONObjectWithData:[l dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil] : nil;
-        if (![list isKindOfClass:NSArray.class]) { g_ctx = 0; g_failed = 1; rl_log(@"[STAY] the engine an earlier run left here does not answer: script tweaks run in jinsb until the next respring"); return NO; }
+        g_ctx = there; NSString *v = js(@"String(__jinsb.build)");
+        if (![build_id() isEqualToString:v ?: @""]) {
+            g_incompatible = YES;
+            rl_log(@"[STAY] resident engine version differs. Respring before starting this build; no new hooks were installed.");
+            return NO;
+        }
+        NSString *l = js(@"__jinsb.list()");
+        NSArray *list = l ? [NSJSONSerialization JSONObjectWithData:[l dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil] : nil;
+        if (![list isKindOfClass:NSArray.class]) {
+            g_incompatible = YES;
+            rl_log(@"[STAY] the existing engine does not answer. Respring before starting a new session.");
+            return NO;
+        }
         for (NSDictionary *t in list) set_state(t[@"id"], t[@"active"]);
         rl_log(@"[STAY] the script engine is here already, with %lu tweak(s)", (unsigned long)list.count);
-        if (![build_id() isEqualToString:v ?: @""]) rl_log(@"[STAY] it is of another version of jinsb and stays until the next respring");
         drain(); drain_from_now_on(); return YES;
     }
     if (!make) return NO; double t = CFAbsoluteTimeGetCurrent(); const char *bad = build();
     if (bad) { g_failed = 1; rl_log(@"[STAY] script tweaks cannot live there without jinsb: %s. They run in jinsb, as before", bad); return NO; }
     rl_log(@"[STAY] the script engine is in place (%.0f ms): script tweaks need jinsb no more, until the next respring", (CFAbsoluteTimeGetCurrent() - t) * 1000); drain(); drain_from_now_on(); return YES;
+}
+
+BOOL rl_resident_incompatible(void) { return g_incompatible; }
+BOOL rl_resident_check_engine(void) {
+    on_queue(^{ ready(NO); });
+    return !g_incompatible;
 }
 
 // ---------------- tweaks ----------------
@@ -155,24 +184,124 @@ static void follow_settings(NSString *identifier) {
     static NSMutableSet *known; if (!known) known = [NSMutableSet set]; if ([known containsObject:identifier]) return; [known addObject:identifier];
     rl_pref_changed(identifier.UTF8String, ^{ later(^{ @autoreleasepool { if (g_ctx && g_rl_ready && state(identifier)) { call(@"setPrefs", @[identifier, settings_of(identifier)]); drain(); } } }); });
 }
+static NSArray *resident_list(void) {
+    NSString *text = js(@"__jinsb.list()");
+    id list = text ? [NSJSONSerialization JSONObjectWithData:[text dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil] : nil;
+    return [list isKindOfClass:NSArray.class] ? list : nil;
+}
+static NSString *hand_over(NSString *identifier, NSString *script) {
+    NSUInteger bytes = [script lengthOfBytesUsingEncoding:NSUTF8StringEncoding], n = script.length;
+    if (bytes > MOST) return nil;
+    NSString *prefs = settings_of(identifier);
+    if (bytes <= LARGEST) {
+        NSArray *args = @[identifier, prefs, script];
+        NSData *json = [NSJSONSerialization dataWithJSONObject:args options:0 error:nil];
+        if (json && json.length <= LARGEST) return call(@"start", args);
+    }
+    if (![js(@"typeof __jinsb.part") isEqualToString:@"function"]) return nil;
+    for (NSUInteger at = 0, index = 0; at < n; index++) @autoreleasepool {
+        NSUInteger end = MIN(at + PART, n);
+        if (end < n && CFStringIsSurrogateHighCharacter([script characterAtIndex:end - 1])) end--;
+        if (![call(@"part", @[identifier, @(index).stringValue, [script substringWithRange:NSMakeRange(at, end - at)]]) isEqualToString:@"ok"]) {
+            call(@"discardPart", @[identifier]); return nil;
+        }
+        at = end;
+    }
+    return call(@"start", @[identifier, prefs, @"", @(n).stringValue]);
+}
 BOOL rl_resident_start(NSString *identifier, NSString *script) {
     __block BOOL done = NO; on_queue(^{ @autoreleasepool {
-        if ([script lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > LARGEST || !ready(YES)) return; follow_settings(identifier);
-        NSString *r = call(@"start", @[identifier, settings_of(identifier), script]); drain(); done = [r isEqualToString:@"started"] || [r isEqualToString:@"here already"];
-        if (!done) { call(@"stop", @[identifier]); drain(); } set_state(identifier, done ? @YES : nil);
-        if (done) rl_log(@"[JS %@] %@; it stays without jinsb", identifier, r); else rl_log(@"[STAY] %@ did not start there: it runs in jinsb", identifier); } });
+        if (!ready([script lengthOfBytesUsingEncoding:NSUTF8StringEncoding] <= MOST)) return;
+        follow_settings(identifier);
+        NSString *r = hand_over(identifier, script);
+        done = [r isEqualToString:@"started"] || [r isEqualToString:@"here already"];
+        if (done) {
+            set_state(identifier, @YES);
+            rl_log(@"[JS %@] %@; it stays without jinsb", identifier, r);
+        } else {
+            rl_resident_stop(identifier);
+        }
+        drain();
+    } });
     return done;
 }
 BOOL rl_resident_has(NSString *identifier) { return state(identifier) != nil; }
 BOOL rl_resident_is_active(NSString *identifier) { return state(identifier).boolValue; }
 void rl_resident_set_active(NSString *identifier, BOOL active) {
-    NSNumber *was = state(identifier); if (!was || was.boolValue == active) return; set_state(identifier, @(active));
-    later(^{ @autoreleasepool { if (!g_ctx || !g_rl_ready) return; if (active) call(@"setPrefs", @[identifier, settings_of(identifier)]); call(active ? @"switchOn" : @"switchOff", @[identifier]); rl_log(@"[JS %@] %@", identifier, active ? @"on" : @"off"); drain(); } });
+    later(^{ @autoreleasepool {
+        NSNumber *was = state(identifier);
+        if (g_incompatible || !was || was.boolValue == active || !g_ctx || !g_rl_ready) return;
+        if (active) call(@"setPrefs", @[identifier, settings_of(identifier)]);
+        if (call(active ? @"switchOn" : @"switchOff", @[identifier])) {
+            set_state(identifier, @(active));
+            rl_log(@"[JS %@] %@", identifier, active ? @"on" : @"off");
+        } else rl_log(@"[STAY] %@ switch did not finish", identifier);
+        drain();
+    } });
 }
-void rl_resident_stop(NSString *identifier) { if (!state(identifier)) return; set_state(identifier, nil); later(^{ @autoreleasepool { if (!g_ctx || !g_rl_ready) return; call(@"stop", @[identifier]); rl_log(@"[JS %@] ended in the target", identifier); drain(); } }); }
-void rl_resident_adopt(NSArray<NSString *> *identifiers) {
-    on_queue(^{ @autoreleasepool { if (!ready(NO)) return; NSData *d = [NSJSONSerialization dataWithJSONObject:identifiers options:0 error:nil];
-        NSString *gone = call(@"stopOthers", @[[[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding]]); if (gone.length) rl_log(@"[STAY] ended, as they are switched off or removed: %@", gone);
-        for (NSString *i in [gone componentsSeparatedByString:@", "]) set_state(i, nil); drain(); } });
+BOOL rl_resident_stop(NSString *identifier) {
+    __block BOOL ended = NO;
+    on_queue(^{ @autoreleasepool {
+        if (!ready(NO)) { ended = !g_incompatible && !state(identifier); return; }
+        // Old resident engines may throw after cancelling one notification. Keep trying without
+        // starting a second copy, and verify that the identifier has actually disappeared.
+        for (int attempt = 0; attempt < 16 && inj_target_alive(); attempt++) {
+            if (call(@"stop", @[identifier])) break;
+        }
+        NSArray *list = resident_list();
+        if (!list) return;
+        ended = YES;
+        for (NSDictionary *entry in list) if ([entry[@"id"] isEqualToString:identifier]) {
+            set_state(identifier, @([entry[@"active"] boolValue])); ended = NO; break;
+        }
+        if (ended) set_state(identifier, nil);
+        else rl_log(@"[STAY] %@ did not end; retry cleanup before starting another copy", identifier);
+        drain();
+    } });
+    return ended;
+}
+BOOL rl_resident_adopt(NSArray<NSString *> *identifiers) {
+    __block BOOL ok = NO;
+    on_queue(^{ @autoreleasepool {
+        if (!ready(NO)) {
+            if (g_incompatible) return;
+            NSMutableDictionary *known = tweaks();
+            @synchronized (known) { ok = known.count == 0; }
+            return;
+        }
+        NSData *d = [NSJSONSerialization dataWithJSONObject:identifiers options:0 error:nil];
+        NSString *gone = call(@"stopOthers", @[[[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding]]);
+        if (gone.length) rl_log(@"[STAY] ended, as they are switched off or removed: %@", gone);
+
+        // A previous resident build can throw while cancelling a notification. Its timer has already been
+        // removed from the set, so retry that tweak individually and continue cleaning the others.
+        NSString *text = js(@"__jinsb.list()");
+        NSArray *list = text ? [NSJSONSerialization JSONObjectWithData:[text dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil] : nil;
+        if (![list isKindOfClass:NSArray.class]) return;
+        for (NSDictionary *entry in list) {
+            NSString *name = entry[@"id"];
+            if (!name.length || [identifiers containsObject:name]) continue;
+            for (int attempt = 0; attempt < 16 && inj_target_alive(); attempt++) {
+                if (call(@"stop", @[name])) break;
+            }
+        }
+
+        text = js(@"__jinsb.list()");
+        list = text ? [NSJSONSerialization JSONObjectWithData:[text dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil] : nil;
+        if (![list isKindOfClass:NSArray.class]) return;
+        NSMutableDictionary *known = tweaks();
+        @synchronized (known) {
+            [known removeAllObjects];
+            ok = YES;
+            for (NSDictionary *entry in list) {
+                NSString *name = entry[@"id"];
+                if (!name.length) continue;
+                known[name] = @([entry[@"active"] boolValue]);
+                if (![identifiers containsObject:name]) { ok = NO; rl_log(@"[STAY] cleanup pending for %@", name); }
+            }
+        }
+        drain();
+    } });
+    return ok;
 }
 NSString *rl_resident_eval(NSString *code) { __block NSString *r; on_queue(^{ if (!ready(YES)) { r = @"not possible here, see the log"; return; } r = call(@"evaluate", @[code]) ?: @"exception, see the log"; drain(); }); return r; }

@@ -32,29 +32,136 @@ if (!hook("SBAlertItemsController", "activateAlertItem:", (self, orig, item) => 
   if (answer < 0 || Date.now() - asked > 5000 || !item || !item.isKindOfClass_(cls("SBUserNotificationAlert")) || String(item.valueForKey_("alertSource")) !== "pasted") return orig();
   asked = 0; after(0, () => { item._sendResponseAndCleanUp_(answer); log(answer ? "the paste was allowed" : "the paste was not allowed"); });
 })) log("iOS's question cannot be answered here");
-const queue = cls("NSOperationQueue").alloc().init(); queue.setMaxConcurrentOperationCount_(3); let seen = -1;
-function fetch(selector, argument, use) {
-  const op = cls("NSInvocationOperation").alloc().initWithTarget_selector_object_(board(), selector, argument), change = seen; let left = 480; asked = Date.now(); queue.addOperation_(op);
-  const wait = () => after(0.25, () => { if (change !== seen) return; if (!op.isFinished()) { if (left-- > 0) wait(); else log("nothing came: the app that copied did not hand it over, or iOS still asks"); return; } safe("pasteboard", () => use(op.result())); }); wait();
+const readQueue = cls("NSOperationQueue").alloc().init(), writeQueue = cls("NSOperationQueue").alloc().init();
+readQueue.setMaxConcurrentOperationCount_(2);
+writeQueue.setMaxConcurrentOperationCount_(1);
+let seen = -1, reading = null, writing = null, nextImage = null, lookupTimer = null;
+const delays = [0.2, 0.4, 0.8, 1.6, 2];
+const deferClipboard = typeof idleAfter === "function" ? idleAfter : after;
+function operation(target, selector, arg) {
+  return cls("NSInvocationOperation").alloc().initWithTarget_selector_object_(target, selector, arg);
+}
+function awaitOperation(job, check) {
+  job.cancelTimer = deferClipboard(delays[Math.min(job.waits++, delays.length - 1)], () => {
+    job.cancelTimer = null;
+    safe("clipboard operation", check);
+  });
+}
+function cancelRead() {
+  const job = reading;
+  reading = null;
+  if (!job) return;
+  if (job.cancelTimer) job.cancelTimer();
+  if (job.op) job.op.cancel();
+}
+function fetch(selector, arg, use) {
+  cancelRead();
+  const job = { change: seen, until: Date.now() + 30000, waits: 0 };
+  reading = job;
+  function check() {
+    if (reading !== job || job.change !== seen) return;
+    if (!job.op && readQueue.operationCount() < 2) {
+      job.op = operation(board(), selector, arg);
+      asked = Date.now();
+      readQueue.addOperation_(job.op);
+      job.waits = 0;
+    }
+    if (job.op && job.op.isFinished()) {
+      reading = null;
+      safe("pasteboard", () => use(job.op.result()));
+    } else if (Date.now() < job.until) {
+      awaitOperation(job, check);
+    } else {
+      cancelRead();
+      log("clipboard read timed out");
+    }
+  }
+  safe("pasteboard", check);
+}
+function cancelWrite() {
+  const job = writing;
+  writing = null;
+  nextImage = null;
+  if (!job) return;
+  if (job.cancelTimer) job.cancelTimer();
+  if (job.op) job.op.cancel();
+  // A write already running finishes against the unlinked temporary file.
+  files.removeItemAtPath_error_(job.partial, null);
+}
+function writeImage() {
+  if (writing || !nextImage) return;
+  const { entry, data } = nextImage;
+  nextImage = null;
+  const path = pathOf(entry), job = { partial: path + ".partial", waits: 0 };
+  writing = job;
+  try {
+    if (!files.createFileAtPath_contents_attributes_(job.partial, null, null)) throw new Error("could not create the temporary image");
+    const handle = cls("NSFileHandle").fileHandleForWritingAtPath_(job.partial);
+    if (!handle) throw new Error("could not open the temporary image");
+    job.op = operation(handle, "writeData:", data);
+    writeQueue.addOperation_(job.op);
+
+    function check() {
+      if (writing !== job) return;
+      if (!job.op.isFinished()) { awaitOperation(job, check); return; }
+      try {
+        handle.closeFile();
+        const attributes = files.attributesOfItemAtPath_error_(job.partial, null);
+        const complete = attributes && Number(attributes.NSFileSize) === entry.size;
+        if (complete && files.moveItemAtPath_toPath_error_(job.partial, path, null)) {
+          add(entry);
+          log("image, " + Math.round(entry.size / 1024) + " KB");
+        } else {
+          files.removeItemAtPath_error_(job.partial, null);
+          log("the clipboard image could not be saved");
+        }
+      } catch (e) {
+        files.removeItemAtPath_error_(job.partial, null);
+        log("clipboard image: " + e);
+      } finally {
+        writing = null;
+        writeImage();
+      }
+    }
+    awaitOperation(job, check);
+  } catch (e) {
+    writing = null;
+    files.removeItemAtPath_error_(job.partial, null);
+    log("clipboard image: " + e);
+  }
 }
 function takeImage(type, ending) {
   fetch("dataForPasteboardType:", type, data => {
-    const e = { file: Date.now() + "." + ending, type, size: data ? Number(data.length()) : 0 }; if (!e.size || e.size > 30000000 || !data.writeToFile_atomically_(pathOf(e), true)) { log("image left out (" + e.size + " bytes)"); return; }
-    add(e); log("image, " + Math.round(e.size / 1024) + " KB");
+    const size = data ? Number(data.length()) : 0;
+    if (!size || size > 30000000) { log("image left out (" + size + " bytes)"); return; }
+    const identity = cls("NSUUID").UUID().UUIDString();
+    nextImage = { entry: { file: Date.now() + "-" + identity + "." + ending, type, size }, data };
+    writeImage();
   });
 }
 function look() {
   safe("pasteboard", () => {
-    const pb = board(), n = pb.changeCount(); if (n === seen) return; seen = n; const types = pb.pasteboardTypes() || []; if (!types.length) return;
+    const pb = board(), n = pb.changeCount(); if (n === seen) return; cancelRead(); seen = n; const types = pb.pasteboardTypes() || []; if (!types.length) return;
     if (types.some(t => /(Concealed|Transient)Type$/.test(t))) return;            // a password manager asks not to keep it
     const image = pref("images") && KINDS.find(k => types.includes(k[0])); if (image) takeImage(...image); else fetch("string", null, s => { if (typeof s === "string" && s.length && s.length < 100000) add({ text: s }); });
   });
 }
-// The word of a change can come before SpringBoard's pasteboard knows of it (the count is still the old one).
-function lookAgain(was, turn) { if (turn < 3) after([0.3, 0.7, 2][turn], () => { if (seen !== was) return; look(); if (seen === was) lookAgain(was, turn + 1); }); }
-
+// A burst of pasteboard notifications starts just one lookup. A notification can arrive before the count changes.
+function copied() {
+  if (pref("late") || lookupTimer) return;
+  const previous = seen, retry = [0.12, 0.3, 0.7, 2];
+  function check(index) {
+    lookupTimer = null;
+    if (pref("late")) return;
+    look();
+    if (seen === previous && index + 1 < retry.length) {
+      lookupTimer = deferClipboard(retry[index + 1], () => check(index + 1));
+    }
+  }
+  lookupTimer = deferClipboard(retry[0], () => check(0));
+}
 // ---- the panel ----
-let window = null, panel = null, table = null, strip = null, open = false, screen = [0, 0], turned = 1, turn = 0; const thumbs = cls("NSCache").alloc().init(); thumbs.setCountLimit_(60);
+let window = null, panel = null, table = null, open = false, screen = [0, 0], turned = 1, turn = 0; const thumbs = cls("NSCache").alloc().init(); thumbs.setCountLimit_(60);
 const color = name => cls("UIColor")[name](), entries = section => section ? recent : kept, sizeOf = b => [b[2], b[3]];
 function sceneNow() {                            // SpringBoard's scene on the display in use
   try { const s = app().windowSceneManager().activeDisplayWindowScene(); if (s) return s; } catch (e) { }
@@ -98,11 +205,11 @@ function show() {
 }
 
 // ---- an entry is chosen ----
-const C = __jinsb.tools.C; let client = 0n;
+const C = __jinsb.tools.C; let client = 0n; const pressed = new Set();
 function key(usage, down) {                      // Command-V from SpringBoard into the field that still has the keyboard
   const allocator = C("CFAllocatorGetDefault"); if (!client) client = C("IOHIDEventSystemClientCreate", allocator); if (!client) return;       // (kept: one that is let go takes its events along)
   const e = C("IOHIDEventCreateKeyboardEvent", allocator, C("mach_absolute_time"), 7n, BigInt(usage), BigInt(down), 0n); if (!e) { log("no key event"); return; }
-  C("IOHIDEventSetSenderID", e, 0x8000000817319375n); C("IOHIDEventSystemClientDispatchEvent", client, e); C("CFRelease", e);
+  C("IOHIDEventSetSenderID", e, 0x8000000817319375n); C("IOHIDEventSystemClientDispatchEvent", client, e); C("CFRelease", e); if (down) pressed.add(usage); else pressed.delete(usage);
 }
 const paste = () => [[0xE3, 1], [0x19, 1], [0x19, 0], [0xE3, 0]].forEach(([usage, down], i) => after(0.02 + i * 0.04, () => safe("paste", () => key(usage, down))));
 function pick(e) {
@@ -117,7 +224,7 @@ function pick(e) {
 }
 function thumb(e) {
   let t = thumbs.objectForKey_(e.file); if (t) return t; const full = cls("UIImage").imageWithContentsOfFile_(pathOf(e)); if (!full) return null; const [w, h] = full.size(), k = w > 0 && h > 0 ? Math.min(1, 52 / Math.max(w, h)) : 1;
-  t = full.imageByPreparingThumbnailOfSize_([w * k, h * k]) || full; thumbs.setObject_forKey_(t, e.file); return t;
+  t = full.imageByPreparingThumbnailOfSize_([w * k, h * k]); if (t) thumbs.setObject_forKey_(t, e.file); return t;
 }
 // The two buttons under a row: the row that was swiped last is the one they are about.
 let swiped = null; const act = fn => callback(() => { const at = swiped; swiped = null; if (at && entries(at[0])[at[1]] === at[2]) { fn(at); save(); } table.reloadData(); });
@@ -137,40 +244,72 @@ const Panel = newClass("JinsbClipLogPanel", "UIView", {
     const section = at.section(), e = entries(section)[at.row()], A = cls("UIContextualAction"); if (!e) return null; swiped = [section, at.row(), e];
     return cls("UISwipeActionsConfiguration").configurationWithActions_([A.contextualActionWithStyle_title_handler_(1, "Delete", remove), A.contextualActionWithStyle_title_handler_(0, section ? "★" : "☆", star)]);
   }],
-  // A long swipe anywhere asks here first: only one that began on the keyboard and goes up, as the interface is turned, is taken.
-  // The keyboard then loses that touch (it would write a word otherwise); every other touch is left alone.
-  "gestureRecognizerShouldBegin:": ["B24@0:8@16", (self, orig, g) => safe("keyboard swipe", () => {
-    const name = /^cl(\d+)$/.exec(g.name() || ""); if (!name) return true; const i = Number(name[1]); if (open || i % 4 !== [0, 0, 1, 3, 2][orientation()]) return false;       // the window of the system gestures does not turn: "up" is one of its sides
-    const s = cls("UIScreen").screens()[i >> 2] || cls("UIScreen").mainScreen(), v = g.view(), p = v.convertPoint_toCoordinateSpace_(g.locationInView_(v), s.fixedCoordinateSpace());
-    return !!app().systemUIScenesCoordinator().inputUISceneController().pointInScreenFixedCoordinateSpace_isInsideKeyboardContentOnDisplay_(p, s.displayIdentity());
+  "gestureRecognizerShouldBegin:": ["B24@0:8@16", (self, orig, g) => safe("swipe", () => {
+    const info = swipeInfo(g); if (!info) return true;
+    if (open || !swipeMode || !info.up) return false;
+    const point = g.locationInView_(info.view);
+    if (swipeMode !== "On the keyboard") return edgePoint(info, point);
+    const p = info.view.convertPoint_toCoordinateSpace_(point, info.screen.fixedCoordinateSpace());
+    return !!app().systemUIScenesCoordinator().inputUISceneController().pointInScreenFixedCoordinateSpace_isInsideKeyboardContentOnDisplay_(p, info.screen.displayIdentity());
   }) === true],
 });
 
-// ---- what opens it ----
-let swipes = null;
-function placeSwipe(on) {
-  if (!on) { for (const g of swipes || []) g.setEnabled_(false); return; } if (!ready()) { log("no panel yet"); return; }
+// Both keyboard and edge swipes use the system gesture window, above the foreground app and its keyboard.
+let swipes = null, swipeMode = null;
+function swipeInfo(g) {
+  const name = /^cl(\d+)$/.exec(g.name() || ""); if (!name) return null;
+  const i = Number(name[1]), o = orientation(), screen = cls("UIScreen").screens()[i >> 2] || cls("UIScreen").mainScreen();
+  return { screen, view: g.view(), o, up: i % 4 === [0, 0, 1, 3, 2][o] };
+}
+function edgePoint(info, point) {
+  const space = info.screen.fixedCoordinateSpace(), [ox, oy, W, H] = space.bounds(), p = info.view.convertPoint_toCoordinateSpace_(point, space);
+  const x = p[0] - ox, y = p[1] - oy, o = info.o;
+  const [vx, vy, w, h] = o === 2 ? [W - x, H - y, W, H] : o === 3 ? [y, W - x, H, W] : o === 4 ? [H - y, x, H, W] : [x, y, W, H];
+  const distance = swipeMode === "At the left edge" ? vx : w - vx;
+  return distance >= 0 && distance <= 48 && vy >= 20 && vy <= h;
+}
+function arrange(on) {
+  const how = on ? String(pref("open")) : "Off";
+  swipeMode = ["On the keyboard", "At the right edge", "At the left edge"].includes(how) ? how : null;
+  if (!swipeMode) { for (const g of swipes || []) g.setEnabled_(false); return; }
+  if (!ready()) { log("no panel yet"); return; }
   if (!swipes) {
     swipes = []; const manager = cls("_UISystemGestureManager").sharedInstance(), screens = cls("UIScreen").screens();
-    screens.forEach((s, n) => [4, 8, 2, 1].forEach((direction, k) => {            // up, down, left, right: one with several directions never fires
+    screens.forEach((s, n) => [4, 8, 2, 1].forEach((direction, k) => {
       const g = cls("UISwipeGestureRecognizer").alloc().initWithTarget_action_(panel, "cl_keyboard:"); g.setDirection_(direction); g.setName_("cl" + (n * 4 + k)); g.setDelegate_(panel); g.setDelaysTouchesEnded_(false);
-      g.setValue_forKey_(110, "minimumPrimaryMovement"); g.setValue_forKey_(90, "maximumSecondaryMovement"); g.setValue_forKey_(0.8, "maximumDuration"); manager.addGestureRecognizer_toDisplayWithIdentity_(g, s.displayIdentity()); swipes.push(g);       // long: typing does not do it
+      manager.addGestureRecognizer_toDisplayWithIdentity_(g, s.displayIdentity()); swipes.push(g);
     }));
   }
-  for (const g of swipes) g.setEnabled_(true);
-}
-function placeStrip(side) {                      // 0: right, 1: left, -1: none
-  const scene = side < 0 ? null : sceneNow(); if (!scene || !ready()) { if (strip) strip.setHidden_(true); return; } const s = sizeOf(scene.screen().bounds()), w = 14;
-  if (!strip) {
-    strip = cls("UIWindow").alloc().initWithWindowScene_(scene); strip.setWindowLevel_(1100); strip.setTag_(TAG); strip.setBackgroundColor_(color("clearColor"));
-    const up = cls("UISwipeGestureRecognizer").alloc().initWithTarget_action_(panel, "cl_swiped:"); up.setDirection_(4); strip.addGestureRecognizer_(up);
+  const keyboard = swipeMode === "On the keyboard";
+  for (const g of swipes) {
+    g.setEnabled_(false);
+    g.setValue_forKey_(keyboard ? 110 : 65, "minimumPrimaryMovement");
+    g.setValue_forKey_(keyboard ? 90 : 38, "maximumSecondaryMovement");
+    g.setValue_forKey_(0.8, "maximumDuration");
+    g.setEnabled_(true);
   }
-  strip.setFrame_(fixed([side ? 0 : s[0] - w, Math.round(s[1] * 0.55), w, Math.round(s[1] * 0.35)], s, orientation())); strip.setHidden_(false);
 }
-function arrange(on) { const how = String(pref("open")); safe("keyboard swipe", () => placeSwipe(on && how === "On the keyboard")); safe("strip", () => placeStrip(!on ? -1 : how === "At the right edge" ? 0 : how === "At the left edge" ? 1 : -1)); }
-onPost("com.apple.pasteboard.notify.changed", () => { if (pref("late")) return; look(); lookAgain(seen, 0); });       // told of a change: nothing asks all the time
-onPost("com.34306.cliplog.toggle", () => safe("panel", show));                              // (RealActionButton)
-after(2, () => { if (seen < 0) safe("pasteboard", () => { seen = board().changeCount(); }); arrange(true); }); onPrefs(() => arrange(true));
+function observe() {
+  onPost("com.apple.pasteboard.notify.changed", copied);
+  onPost("com.34306.cliplog.toggle", () => safe("panel", show));
+}
+observe();
+after(2, () => { if (seen < 0) safe("pasteboard", () => { seen = board().changeCount(); }); safe("swipe", () => arrange(true)); }); onPrefs(() => safe("swipe", () => arrange(true)));
 // An update of jinsb moves its folder, with what is in it; the new address comes when jinsb is opened. What was copied in between is saved then.
 onPrefs(() => { const now = home(); if (now === folder) return; folder = now; files.createDirectoryAtPath_withIntermediateDirectories_attributes_error_(folder, true, null, null); save(); });
-onSwitch(on => { if (!on) { open = false; if (window) window.setHidden_(true); } else safe("pasteboard", () => { seen = board().changeCount(); }); arrange(on); });
+onSwitch(on => {
+  if (!on) {
+    open = false; turn++; asked = 0;
+    safe("swipe", () => arrange(false));
+    safe("hide panel", () => { if (window) window.setHidden_(true); });
+    if (lookupTimer) { lookupTimer(); lookupTimer = null; }
+    safe("cancel read", cancelRead);
+    safe("cancel write", cancelWrite);
+    safe("clear thumbnails", () => thumbs.removeAllObjects());
+    for (const usage of [...pressed].reverse()) safe("release key", () => key(usage, 0));
+  } else {
+    observe();
+    safe("pasteboard", () => { seen = board().changeCount(); });
+    safe("swipe", () => arrange(true));
+  }
+});
