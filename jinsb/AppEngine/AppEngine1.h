@@ -127,6 +127,7 @@
 #define rl_ivar_getOffset ae1_rl_ivar_getOffset
 #define rl_ivar_getTypeEncoding ae1_rl_ivar_getTypeEncoding
 #define rl_keepalive ae1_rl_keepalive
+#define rl_stop_keepalive ae1_rl_stop_keepalive
 #define rl_layout ae1_rl_layout
 #define rl_layout_for ae1_rl_layout_for
 #define rl_leftovers ae1_rl_leftovers
@@ -201,6 +202,9 @@
 #define rl_twin_remote ae1_rl_twin_remote
 #define rl_when_app_gone ae1_rl_when_app_gone
 #define script_adopt ae1_script_adopt
+#define script_kill_all ae1_script_kill_all
+#define script_reload_all ae1_script_reload_all
+#define script_set_runtime_stopped ae1_script_set_runtime_stopped
 #define script_eval ae1_script_eval
 #define script_is_loaded ae1_script_is_loaded
 #define script_is_running ae1_script_is_running

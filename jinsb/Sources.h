@@ -17,6 +17,7 @@ NSArray<NSDictionary *> *sources_all(void);         // { url, name, description,
 NSString *sources_add(NSString *url);               // nil = added (and being fetched), else why not
 void sources_remove(NSString *url);
 void sources_refresh(void (^done)(void));           // fetches every source again
+void sources_refresh_source(NSString *url, void (^done)(void));
 
 NSArray<NSDictionary *> *sources_installed(void);                   // installed package files
 NSDictionary *sources_installed_package(NSString *identifier);

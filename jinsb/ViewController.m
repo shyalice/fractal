@@ -1,299 +1,1124 @@
-//  ViewController.m - the "Log" tab: a log view and two actions. (The tweaks and their settings: PrefsUI.m.)
-//  Launch arguments for unattended runs: "inject", "ktest" (kernel read/write self test), "respring".
-#include <stdatomic.h>
-#include <sys/mount.h>
 #import "ViewController.h"
-#import "Inject.h"
-#import "KeepRunning.h"
-#import "Resident.h"
+#import "Fractal/Views/FractalRunView.h"
+#import "Fractal/Views/FractalSettingsViewController.h"
+#import "Fractal/Views/FractalTabBarController.h"
+#import "Fractal/Views/FractalAppsViewController.h"
+#import "Fractal/Views/FractalWindow.h"
 #import "Prefs.h"
 #import "Sources.h"
-
-#import "Kernel.h"
-extern int inject_bootstrap(void);  // Inject.m
+#import "AppInject.h"
 #import "Bridge.h"
-#import "LastCall.h"
-#import "Sources.h"
+#import "Kernel.h"
+#import "Script.h"
+#import "KeepRunning.h"
+#include <stdatomic.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
 #include <fcntl.h>
 #include <mach/mach.h>
 #include <objc/message.h>
-extern int g_inj_local; extern int inject_local(void); extern int g_inj_ready; extern uint64_t g_inj_sbpid; extern void rl_selftest(void);
-static void inject_hook(void) { int r = inject_bootstrap(); app_log(r == 2 ? "[INJ] RESULT: target threads armed" : r ? "[INJ] RESULT: bootstrap failed" : "[INJ] RESULT: SpringBoard call channel ready"); }
-
 #include <pthread.h>
-#include <sys/stat.h>
-#include <sys/sysctl.h>
+
+extern int inject_bootstrap(void);
+extern int g_inj_local;
+extern int inject_local(void);
+extern int g_inj_ready;
+extern void rl_selftest(void);
+extern void schedule_hook_teardown(void);
+extern void respring_present(UIViewController *host);
+
+static NSString *const kInjectOnLaunch = @"injectOnLaunch";
+static NSString *const kReturnHome = @"returnToHomeScreen";
+static NSString *const kUnsettled = @"injectUnsettled";
+static BOOL pref_on(NSString *key) { return [NSUserDefaults.standardUserDefaults boolForKey:key]; }
+static BOOL g_unasked;
+
+static UIImage *FractalLoadAppIcon(NSString *bundle) {
+    if (!bundle.length) return nil;
+    static NSCache<NSString *, UIImage *> *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cache = [NSCache new]; });
+    UIImage *cached = [cache objectForKey:bundle];
+    if (cached) return cached;
+
+    NSString *directory = [NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject
+                           stringByAppendingPathComponent:@"fractal-app-icons"];
+    [NSFileManager.defaultManager createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:NULL];
+    NSString *filename = [[bundle stringByReplacingOccurrencesOfString:@"/" withString:@"_"] stringByAppendingPathExtension:@"png"];
+    NSString *path = [directory stringByAppendingPathComponent:filename];
+    UIImage *image = [UIImage imageWithContentsOfFile:path];
+    if (!image && g_rl_ready && rl_app_icon(bundle, path) == 0) image = [UIImage imageWithContentsOfFile:path];
+    if (image) [cache setObject:image forKey:bundle];
+    return image;
+}
+
+static void inject_hook(void) {
+    int result = inject_bootstrap();
+    app_log(result == 2 ? "[INJ] RESULT: target threads armed" :
+            result ? "[INJ] RESULT: bootstrap failed" :
+            "[INJ] RESULT: SpringBoard call channel ready");
+}
+
 #define LOG_MAX 4000000
 NSString *const AppLogDidChange = @"AppLogDidChange";
-static NSMutableString *gLog; static FILE *gLogFile;
+static NSMutableString *gLog;
+static FILE *gLogFile;
+static _Atomic int gLogNotificationQueued;
+static dispatch_queue_t gLogIO;
 static NSString *Docs(void) { return NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject; }
-void app_log(const char *line) {
-    static dispatch_once_t once; dispatch_once(&once, ^{ gLog = [NSMutableString string]; });
-    static pthread_mutex_t fl = PTHREAD_MUTEX_INITIALIZER; pthread_mutex_lock(&fl);
-    if (gLogFile && ftell(gLogFile) > LOG_MAX) { fclose(gLogFile); gLogFile = NULL; }
-    if (!gLogFile) {        // a log that has grown too large becomes jinsb_log_old.txt, in place of the one before it
-        NSString *f = [Docs() stringByAppendingPathComponent:@"jinsb_log.txt"]; struct stat st;
-        if (!stat(f.fileSystemRepresentation, &st) && st.st_size > LOG_MAX) rename(f.fileSystemRepresentation, [Docs() stringByAppendingPathComponent:@"jinsb_log_old.txt"].fileSystemRepresentation);
-        gLogFile = fopen(f.fileSystemRepresentation, "a"); if (gLogFile) fseek(gLogFile, 0, SEEK_END); }
-    // lines of the injection are forced to disk: after a kernel panic they are the only record of how far it got
-    if (gLogFile) {         // the time, once a minute, on a line of its own
-        time_t now = time(NULL); static _Atomic long last; long m = now / 60;
-        if (atomic_exchange(&last, m) != m) { struct tm tm; localtime_r(&now, &tm); char t[48]; strftime(t, sizeof t, "[TIME] %Y-%m-%d %H:%M", &tm); fprintf(gLogFile, "%s\n", t); } }
-    if (gLogFile) { fprintf(gLogFile, "%s\n", line); fflush(gLogFile); if (!strncmp(line, "[INJ]", 5) || !strncmp(line, "[HOOK]", 6) || !strncmp(line, "[K]", 3) || !strncmp(line, "===", 3)) fcntl(fileno(gLogFile), F_FULLFSYNC); }
-    pthread_mutex_unlock(&fl);
-    NSLog(@"[jinsb] %s", line);
-    NSString *s = [NSString stringWithUTF8String:line] ?: @"(non-utf8 line)";
-    @synchronized (gLog) { [gLog appendFormat:@"%@\n", s]; if (gLog.length > 1500000) [gLog deleteCharactersInRange:NSMakeRange(0, 500000)]; }
-    dispatch_async(dispatch_get_main_queue(), ^{ [NSNotificationCenter.defaultCenter postNotificationName:AppLogDidChange object:nil]; });
+static void ensure_log_loaded(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        gLog = [NSMutableString string];
+        gLogIO = dispatch_queue_create("wtf.killed.fractal.log-io", DISPATCH_QUEUE_SERIAL);
+        NSString *path = [Docs() stringByAppendingPathComponent:@"jinsb_log.txt"];
+        NSString *old = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+        if (old.length) [gLog appendString:old];
+    });
 }
-NSString *app_log_text(void) { if (!gLog) return @""; @synchronized (gLog) { return [gLog copy]; } }
+static void persist_log_line(NSString *line) {
+    if (gLogFile && ftell(gLogFile) > LOG_MAX) { fclose(gLogFile); gLogFile = NULL; }
+    if (!gLogFile) {
+        NSString *path = [Docs() stringByAppendingPathComponent:@"jinsb_log.txt"];
+        struct stat st;
+        if (!stat(path.fileSystemRepresentation, &st) && st.st_size > LOG_MAX) {
+            rename(path.fileSystemRepresentation, [Docs() stringByAppendingPathComponent:@"jinsb_log_old.txt"].fileSystemRepresentation);
+        }
+        gLogFile = fopen(path.fileSystemRepresentation, "a");
+        if (gLogFile) fseek(gLogFile, 0, SEEK_END);
+    }
+    if (gLogFile) {
+        BOOL durable = [line hasPrefix:@"[INJ]"] || [line hasPrefix:@"[HOOK]"] || [line hasPrefix:@"[K]"] || [line hasPrefix:@"==="];
+        fprintf(gLogFile, "%s\n", line.UTF8String ?: "(non-utf8 line)");
+        fflush(gLogFile);
+        if (durable) fcntl(fileno(gLogFile), F_FULLFSYNC);
+    }
+}
+void app_log(const char *line) {
+    ensure_log_loaded();
+    NSString *s = [NSString stringWithUTF8String:line ?: ""] ?: @"(non-utf8 line)";
+    @synchronized (gLog) {
+        [gLog appendFormat:@"%@\n", s];
+        if (gLog.length > 1500000) [gLog deleteCharactersInRange:NSMakeRange(0, 500000)];
+    }
 
-// The copies of models that sessions of earlier versions left in the ANE service's storage (#68): no app may open that
-// folder, but iOS has a daily job that deletes every copy whose original is gone, and SpringBoard may start it at any
-// time. The job looks at everything first and deletes after that: minutes, when there is a lot.
-NSString *clean_old_models(void) {        // nil: started
-    if (!g_rl_ready) return T(@"Tap Inject first: SpringBoard starts the cleanup.");
-    @try { id cls = (id)rl_getClass("_DASScheduler"); SEL shared = NSSelectorFromString(@"sharedScheduler"), run = NSSelectorFromString(@"forceRunActivities:");
+
+    dispatch_async(gLogIO, ^{
+        persist_log_line(s);
+        NSLog(@"[jinsb] %@", s);
+    });
+    if (!atomic_exchange(&gLogNotificationQueued, 1)) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            atomic_store(&gLogNotificationQueued, 0);
+            [NSNotificationCenter.defaultCenter postNotificationName:AppLogDidChange object:nil];
+        });
+    }
+}
+NSString *app_log_text(void) { ensure_log_loaded(); @synchronized (gLog) { return [gLog copy]; } }
+
+static void reset_persisted_log(void) {
+    ensure_log_loaded();
+    dispatch_sync(gLogIO, ^{
+        if (gLogFile) { fclose(gLogFile); gLogFile = NULL; }
+        NSString *path = [Docs() stringByAppendingPathComponent:@"jinsb_log.txt"];
+        NSString *oldPath = [Docs() stringByAppendingPathComponent:@"jinsb_log_old.txt"];
+        [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+        [[NSFileManager defaultManager] removeItemAtPath:oldPath error:nil];
+    });
+    @synchronized (gLog) { [gLog setString:@""]; }
+}
+
+NSString *clean_old_models(void) {
+    if (!g_rl_ready) return T(@"Tap Start first: SpringBoard starts the cleanup.");
+    @try {
+        id cls = (id)rl_getClass("_DASScheduler"); SEL shared = NSSelectorFromString(@"sharedScheduler"), run = NSSelectorFromString(@"forceRunActivities:");
         id das = [cls respondsToSelector:shared] ? ((id (*)(id, SEL))objc_msgSend)(cls, shared) : nil;
         if (![das respondsToSelector:run]) return T(@"This iOS version has no such cleanup.");
         ((void (*)(id, SEL, id))objc_msgSend)(das, run, @[@"com.apple.aned.danglingModelsGC"]);
     } @catch (id e) { return [e description]; }
-    app_log("[CLEAN] iOS was asked to delete the old model copies. It does that by itself in the background and says nothing; copies younger than a day are kept.");
-    // what can be seen from here: the free space
-    struct statfs f; statfs(NSHomeDirectory().fileSystemRepresentation, &f); int64_t before = (int64_t)f.f_bavail * f.f_bsize;
-    for (NSNumber *m in @[@1, @3, @5, @10]) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, m.intValue * 60 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        struct statfs n; statfs(NSHomeDirectory().fileSystemRepresentation, &n); int64_t now = (int64_t)n.f_bavail * n.f_bsize;
-        rl_log(@"[CLEAN] after %d min: %.2f GB free, %+.2f GB since the start", m.intValue, now / 1e9, (now - before) / 1e9); });
+    app_log("[CLEAN] iOS was asked to delete old model copies.");
     return nil;
 }
-
-@implementation ViewController
-@end
-
-// Two options the user can turn on: inject as soon as jinsb opens, and go to the Home Screen once the tweaks are in.
-static NSString *const kInjectOnLaunch = @"injectOnLaunch";
-static NSString *const kReturnHome = @"returnToHomeScreen";
-// Set while an injection is in flight and for a minute after it; a relaunch that still sees it was a respring or a crash,
-// so inject-on-launch waits for the user instead of walking into the same failure again.
-static NSString *const kUnsettled = @"injectUnsettled";
-static BOOL pref_on(NSString *key) { return [NSUserDefaults.standardUserDefaults boolForKey:key]; }
-static void set_pref(NSString *key, BOOL on) { [NSUserDefaults.standardUserDefaults setBool:on forKey:key]; CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication); }
+static void set_pref(NSString *key, BOOL value) {
+    [NSUserDefaults.standardUserDefaults setBool:value forKey:key];
+    CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication);
+}
 static void settled(void) { set_pref(kUnsettled, NO); keep_settled(); }
-static BOOL g_unasked;       // the injection that begins now was started by KeepRunning.m
 
-// What a report needs and people forget to say: the device, its iOS build, the tweaks from sources with their versions.
-static void log_device(void) {
-    char model[32] = {0}, build[32] = {0}; size_t n = sizeof model - 1; sysctlbyname("hw.machine", model, &n, NULL, 0); n = sizeof build - 1; sysctlbyname("kern.osversion", build, &n, NULL, 0);
-    NSMutableArray *a = [NSMutableArray array]; for (NSDictionary *p in sources_installed()) [a addObject:[NSString stringWithFormat:@"%@ %@%@", p[@"id"], p[@"version"] ?: @"?", rl_tweak_on(p[@"id"]) ? @"" : @" (off)"]];
-    rl_log(@"[INFO] %s, iOS %@ (%s)", model, UIDevice.currentDevice.systemVersion, build);
-    rl_log(@"[INFO] from sources: %@", a.count ? [a componentsJoinedByString:@", "] : @"none");
-}
 
-@interface MainViewController () <UITextViewDelegate>
-@property (nonatomic, assign) BOOL reading;         // the user has scrolled up in the log: it stays where it is
-@end
-@interface JinsbSettingsViewController : UITableViewController
-@end
-@implementation JinsbSettingsViewController
-- (instancetype)init { return [super initWithStyle:UITableViewStyleInsetGrouped]; }
-- (void)viewDidLoad { [super viewDidLoad]; self.title = T(@"Settings");
-    [NSNotificationCenter.defaultCenter addObserver:self.tableView selector:@selector(reloadData) name:UIApplicationBackgroundRefreshStatusDidChangeNotification object:nil]; }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { return 3; }
-- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s { return s == 2 ? 1 : s ? 3 : 2; }
-- (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)s { return s == 2 ? T(@"Tweaks from sources") : s ? T(@"Keep running") : nil; }
-- (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)s {
-    if (s == 2) return T(@"These tweaks are scripts. Once started they live in SpringBoard, or in the app they are for, and go on when jinsb is closed. They end with a respring, a restart, or the end of that app. Some of the tweaks that are part of jinsb do the same, the others still need it. A change here counts from the next time the tweaks are started.");
-    if (s) return [T(@"Swiping jinsb away in the app switcher only removes its card: it goes on in the background. When it ends all the same, or after a respring, it comes back and starts the tweaks. That takes about half a minute, sometimes a few minutes. Every start can fail or restart the iPhone, as with Inject; after a crash right after one, or several starts without a quiet hour in between, jinsb waits for you. \"Respring\" in jinsb turns the tweaks off until the next Inject.\n\nThe tweaks of an app run until that app ends. An app that cannot be swiped away keeps them.")
-        stringByAppendingString:keep_can_wake() ? @"" : [@"\n\n" stringByAppendingString:T(@"Background App Refresh is off for jinsb or for all apps: iOS does not start jinsb again after a respring. Turn it on in Settings > General > Background App Refresh.")]];
-    return T(@"If SpringBoard crashes during an injection or within a minute after it, jinsb waits for you to tap Inject.\n\nThe Shortcuts app has the action \"Inject\": it starts the tweaks without opening jinsb."); }
-- (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
-    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil]; cell.textLabel.numberOfLines = 0;
-    NSString *key = @[@[kInjectOnLaunch, kReturnHome], @[kKeepRunning, kKeepAfterRestart, kKeepApps], @[kResident]][ip.section][ip.row];
-    cell.textLabel.text = @[@[T(@"Inject on launch"), T(@"Return to Home Screen")], @[T(@"Keep the tweaks running"), T(@"Also after a restart of the iPhone"), T(@"Apps with tweaks cannot be swiped away")], @[T(@"Stay without jinsb")]][ip.section][ip.row];
-    cell.selectionStyle = UITableViewCellSelectionStyleNone; UISwitch *sw = [UISwitch new]; sw.on = ip.section == 2 ? rl_resident_wanted() : pref_on(key); sw.accessibilityLabel = cell.textLabel.text;
-    [sw addAction:[UIAction actionWithHandler:^(UIAction *a) { BOOL on = ((UISwitch *)a.sender).on; if (ip.section != 1) { set_pref(key, on); return; }
-        keep_set(key, on); if (!ip.row) [tv reloadRowsAtIndexPaths:@[[NSIndexPath indexPathForRow:1 inSection:1]] withRowAnimation:UITableViewRowAnimationNone]; }] forControlEvents:UIControlEventValueChanged]; cell.accessoryView = sw;
-    if ([key isEqualToString:kKeepAfterRestart]) sw.enabled = keep_is_on(kKeepRunning);      // (it adds to the first one)
-    return cell;
-}
+@interface FractalGlassButton : UIButton
 @end
 
-@implementation MainViewController { UITextView *_tv; BOOL _busy; NSString *_crashed, *_crashCall; BOOL _ended; void (^_done)(void); }
-+ (instancetype)shared { static MainViewController *c; static dispatch_once_t once; dispatch_once(&once, ^{ c = [self new]; }); return c; }
-- (BOOL)busy { return _busy; }
-- (void)injectThen:(void (^)(void))done { void (^before)(void) = _done; _done = ^{ if (before) before(); done(); }; [self inject]; }       // (with one already running: called when that one is through)
-- (void)viewDidLoad {
-    [super viewDidLoad]; self.title = @"jinsb"; self.view.backgroundColor = UIColor.systemBackgroundColor;
-    _tv = [[UITextView alloc] initWithFrame:self.view.bounds]; _tv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    _tv.editable = NO; _tv.delegate = self; _tv.font = [UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightRegular]; [self.view addSubview:_tv];
-    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"gearshape"] style:UIBarButtonItemStylePlain target:self action:@selector(openSettings)];
-    self.navigationItem.leftBarButtonItem.accessibilityLabel = T(@"Settings");
-    self.navigationItem.rightBarButtonItems = @[
-        [[UIBarButtonItem alloc] initWithTitle:T(@"Inject") style:UIBarButtonItemStyleDone target:self action:@selector(inject)],
-        [[UIBarButtonItem alloc] initWithTitle:T(@"Respring") style:UIBarButtonItemStylePlain target:self action:@selector(respring)],
-        [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"square.and.arrow.up"] style:UIBarButtonItemStylePlain target:self action:@selector(shareLog:)],
-        [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"trash"] style:UIBarButtonItemStylePlain target:self action:@selector(clean)] ];
-    self.navigationItem.rightBarButtonItems[2].accessibilityLabel = T(@"Share the log"); self.navigationItem.rightBarButtonItems[3].accessibilityLabel = T(@"Clean up");
-    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(refresh) name:AppLogDidChange object:nil];
-    // A suspended app cannot answer hooks and SpringBoard's main thread would hang in the next hooked call: without a
-    // keep-alive assertion the hooks leave when the app goes to the background and come back with it.
-    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
-        if (g_rl_ready && !g_rl_keepalive && !g_inj_local) { app_log("[HOOK] going to the background without keep-alive: hooks removed until the app is opened again"); rl_hooks_remove_all(); } }];
-    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillEnterForegroundNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
-        if (g_rl_ready && !g_rl_keepalive && !g_inj_local) dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ rl_hooks_install_pending(); }); }];
-    NSArray *args = NSProcessInfo.processInfo.arguments;
-    { extern const void *_dyld_get_shared_cache_range(size_t *length); size_t len = 0; const void *b = _dyld_get_shared_cache_range(&len);
-      rl_log(@"[INJ] jinsb %@, this app's shared cache: 0x%llx (slide 0x%llx, %zu MB)", [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"], (uint64_t)b, (uint64_t)b - 0x180000000ull, len >> 20); }
-    log_device();
-    { extern int g_local_handoff; g_local_handoff = [args containsObject:@"handoff"]; }
-    { extern int g_pump_loop; g_pump_loop = [args containsObject:@"pumploop"]; }
-    if ([args containsObject:@"local"]) dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{      // loopback: everything inside this app
-        if (!inject_local() && !rl_start()) { rl_selftest(); app_log("=== ready ===");
-            if ([args containsObject:@"cmd"]) { extern void rl_cmd_loop(void); rl_cmd_loop(); }       // the command channel against this app itself: new helpers run here before they run inside SpringBoard
-        } else app_log("=== done ==="); });
-    if ([args containsObject:@"inject"]) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self inject]; });
-    if ([args containsObject:@"ktest"]) dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ kernel_selftest(); app_log("=== done ==="); });
-    if ([args containsObject:@"respring"]) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self respring]; });
-    // Inject on launch: only when the user asked for it, the app was opened normally (not by a launch argument), and the
-    // last run did not end during or right after an injection - otherwise a tweak that takes SpringBoard down would do it
-    // again before the user can turn it off.
-    NSString *who = nil, *what = nil;
-    if (last_call_open([NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES).firstObject stringByAppendingPathComponent:@"last_call"], &who, &what)) {
-        rl_log(@"[JS %@] SpringBoard ended in the last run while this tweak was calling %@", who, what); _crashed = who; _crashCall = what; }
-    last_call_stay_open([NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES).firstObject stringByAppendingPathComponent:@"last_call_stay"]);
-    if (!_crashed && last_call_stayed(&who, &what)) { rl_log(@"[JS %@] SpringBoard ended while this tweak was calling %@", who, what); _crashed = who; _crashCall = what; }
-    // (when this app outlives SpringBoard: the next time it is opened)
-    [NSNotificationCenter.defaultCenter addObserverForName:LastCallEnded object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
-        self->_ended = YES; self->_crashed = n.userInfo[@"who"]; self->_crashCall = n.userInfo[@"what"]; [self showCrash]; }];
-    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(showCrash) name:UIApplicationDidBecomeActiveNotification object:nil];
-    BOOL byArgs = [args containsObject:@"inject"] || [args containsObject:@"local"] || [args containsObject:@"ktest"] || [args containsObject:@"respring"];
-    if (pref_on(kInjectOnLaunch) && !byArgs) {
-        if (_crashed) app_log("[INJ] inject on launch skipped: SpringBoard ended during a call of a tweak");
-        else if (pref_on(kUnsettled)) app_log("[INJ] inject on launch skipped: the last run ended during or just after an injection");
-        else dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-            if (UIApplication.sharedApplication.applicationState != UIApplicationStateBackground) { [self inject]; return; }
-            __block id seen = [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {      // started in the background, where KeepRunning.m decides: once the user opens it
-                [NSNotificationCenter.defaultCenter removeObserver:seen]; seen = nil; if (!g_rl_ready && !pref_on(kUnsettled)) [self inject]; }]; });
-    }
-}
-- (void)viewDidAppear:(BOOL)animated { [super viewDidAppear:animated]; keep_still_here(); [self showCrash]; }
-- (void)showCrash {         // once, when the user looks at this page
-    NSString *who = nil, *what = nil; if (!_crashed && last_call_stayed(&who, &what)) { rl_log(@"[JS %@] SpringBoard ended while this tweak was calling %@", who, what); _crashed = who; _crashCall = what; }
-    NSString *identifier = _crashed; if (!identifier || !self.view.window || self.presentedViewController || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
-    _crashed = nil; if (_ended) { _ended = NO; last_call_clear(); }
-    NSDictionary *p = sources_installed_package(identifier); NSString *name = [p[@"name"] isKindOfClass:NSString.class] ? p[@"name"] : identifier;
-    [self alert:T(@"SpringBoard crashed") text:[NSString stringWithFormat:T(@"It happened while %@ was calling “%@”. That tweak may be the cause."), name, _crashCall]
-         action:rl_tweak_on(identifier) ? [UIAlertAction actionWithTitle:T(@"Turn off this tweak") style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { rl_tweak_set(identifier, NO); }] : nil];
-}
-- (void)openSettings { [self.navigationController pushViewController:[JinsbSettingsViewController new] animated:YES]; }
-- (void)scrollViewWillBeginDragging:(UIScrollView *)v { self.reading = YES; }
-- (void)scrollViewDidScrollToTop:(UIScrollView *)v { self.reading = YES; }
-- (void)scrollViewDidEndDragging:(UIScrollView *)v willDecelerate:(BOOL)more { if (!more) [self scrollViewDidEndDecelerating:v]; }
-- (void)scrollViewDidEndDecelerating:(UIScrollView *)v {        // back at the end: new lines show again
-    if (v.contentOffset.y + v.bounds.size.height - v.adjustedContentInset.bottom < v.contentSize.height - 30) return; self.reading = NO; [self refresh]; }
-- (void)viewDidDisappear:(BOOL)animated { [super viewDidDisappear:animated]; self.reading = NO; [self refresh]; }
-- (void)refresh { if (self.reading) return; NSString *t = app_log_text(); if (t.length > 60000) t = [t substringFromIndex:t.length - 60000]; _tv.text = t; [_tv scrollRangeToVisible:NSMakeRange(_tv.text.length, 0)]; }
-// (the respring can take the app down before the system has written a setting changed a moment ago)
-- (void)respring { settled(); keep_stopping(); last_call_stop((int)g_inj_sbpid); respring_present(self); }
-- (void)alert:(NSString *)title text:(NSString *)text action:(UIAlertAction *)action {
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:title message:text preferredStyle:UIAlertControllerStyleAlert];
-    if (action) [a addAction:action]; [a addAction:[UIAlertAction actionWithTitle:action ? T(@"Cancel") : T(@"OK") style:UIAlertActionStyleCancel handler:nil]]; [self presentViewController:a animated:YES completion:nil];
-}
-- (void)clean {
-    if (!g_rl_ready) { [self alert:T(@"Clean up") text:T(@"Tap Inject first: SpringBoard starts the cleanup.") action:nil]; return; }
-    [self alert:T(@"Clean up") text:T(@"iOS deletes the files that earlier injections left in System Data. This can take several minutes.") action:[UIAlertAction actionWithTitle:T(@"Clean up") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) {
-        dispatch_async(rl_tweak_queue(), ^{ NSString *why = clean_old_models(); if (why) dispatch_async(dispatch_get_main_queue(), ^{ [self alert:T(@"Clean up") text:why action:nil]; }); }); }]];
-}
-// The log file holds the earlier runs too: after a freeze or a restart it is the only record of the run that failed.
-- (void)shareLog:(UIBarButtonItem *)item {
-    NSURL *file = [NSURL fileURLWithPath:[Docs() stringByAppendingPathComponent:@"jinsb_log.txt"]];
-    UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[file] applicationActivities:nil];
-    share.popoverPresentationController.barButtonItem = item; [self presentViewController:share animated:YES completion:nil];
-}
-- (void)inject {
-    // A second injection into a SpringBoard whose main thread already waits on this app's hooks borrows that very
-    // thread again and stops it for good: the phone freezes. Once per run of the app is all it takes.
-    if (g_rl_ready && !inj_target_alive()) { [self alert:T(@"Inject") text:T(@"SpringBoard has restarted, so the tweaks have stopped. Close this app, open it again and tap Inject.") action:nil]; return; }
-    if (g_rl_ready) {
-        UIAlertController *a = [UIAlertController alertControllerWithTitle:T(@"Already injected") message:T(@"The tweaks are running. To start other tweaks, close this app, open it again and tap Inject.") preferredStyle:UIAlertControllerStyleAlert];
-        if (keep_is_on(kKeepRunning) && !g_inj_local) {       // jinsb's card cannot be swiped away then: it ends and comes back by itself
-            a.message = T(@"The tweaks are running. To start other tweaks, jinsb has to start again: it closes, and the tweaks are back after about half a minute.");
-            [a addAction:[UIAlertAction actionWithTitle:T(@"Start again") style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { NSString *wait = keep_restart(); if (wait) [self alert:T(@"Start again") text:wait action:nil]; }]]; }
-        [a addAction:[UIAlertAction actionWithTitle:keep_is_on(kKeepRunning) ? T(@"Cancel") : T(@"OK") style:UIAlertActionStyleCancel handler:nil]]; [self presentViewController:a animated:YES completion:nil]; return;
-    }
-    if (_busy) return; _busy = YES; set_pref(kUnsettled, YES); keep_injecting(!g_unasked); g_unasked = NO; UIApplication.sharedApplication.idleTimerDisabled = YES;      // (the display stays on while it injects)
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        kernel_run(inject_hook);
-        { extern int g_inj_armed, inject_target_phase2(void); if (g_inj_armed) inject_target_phase2(); }       // target mode (an ordinary app), see Inject.m
-        // hooks go in only after the kernel session has been closed
-        NSArray *args = NSProcessInfo.processInfo.arguments;
-        if (g_inj_ready && !rl_start()) {
-            rl_keepalive(); keep_injected(); if ([args containsObject:@"selftest"]) rl_selftest(); app_log("=== ready ===");
-            rl_log(@"%@", keep_is_on(kKeepRunning) ? T(@"jinsb keeps the tweaks running, see Settings.") : rl_resident_wanted() ? T(@"Keep this app open in the background: closing it removes the tweaks that run in jinsb, and a respring removes all of them.") : T(@"Keep this app open in the background: closing it or a respring removes the tweaks."));
-            if ([args containsObject:@"home"]) dispatch_async(dispatch_get_main_queue(), ^{ [UIApplication.sharedApplication performSelector:NSSelectorFromString(@"suspend")]; });
-            if ([args containsObject:@"cmd"]) { extern void rl_cmd_loop(void); static dispatch_once_t once; dispatch_once(&once, ^{ dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ rl_cmd_loop(); }); }); }      // development: commands from the Mac (Cmd.m)
-            if ([args containsObject:@"mwpress"]) @autoreleasepool { @try {        // test aid: the long-press action MilkyWay attaches to the app switcher's cards, sent to every card as the gesture would send it
-                sleep(6);
-                // the action only looks at [gesture state]: any object whose -state is 1 (UIGestureRecognizerStateBegan) will do - a paused property animator is "active" = 1
-                id fake = [[(id)rl_getClass("UIViewPropertyAnimator") alloc] initWithDuration:600 curve:0 animations:nil]; [fake pauseAnimation];
-                for (NSString *cn in @[@"SBAppSwitcherPageView", @"SBFluidSwitcherItemContainer"]) { NSArray *cards = rl_find_views(cn.UTF8String);
-                    rl_log(@"[WATCH] %lu %@ in SpringBoard's windows; stand-in gesture state %ld", (unsigned long)cards.count, cn, (long)[(UIGestureRecognizer *)fake state]);
-                    for (id card in cards) { if (rl_find_views("MWWindowView").count >= 2) break; ((void (*)(id, SEL, id))objc_msgSend)(card, NSSelectorFromString(@"mw_longPressAction:"), fake); sleep(1); }
-                    if (cards.count) break; }
-                sleep(6); rl_dump_views("MWWindowView"); rl_screenshot([Docs() stringByAppendingPathComponent:@"mwp.png"]);
-            } @catch (id e) { rl_log(@"[WATCH] exception: %@", e); } }
-            for (NSString *a in args) if ([a hasPrefix:@"mwtest="]) {       // test aid: MilkyWay's own window function for that app (which must be running), as the long-press in the app switcher would call it
-                extern void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) __attribute__((weak_import)); NSString *bid = [a substringFromIndex:7];
-                sleep(25); rl_log(@"[WATCH] MilkyWay: window for %@", bid);
-                if (&mw_createWindowForApp) dispatch_async(rl_tweak_queue(), ^{ @try { mw_createWindowForApp(bid, nil); } @catch (id e) { rl_log(@"[WATCH] exception: %@", e); } });
-                sleep(10); rl_log(@"[WATCH] hook calls %@", rl_hook_stats()); rl_dump_views("MWWindowView"); rl_screenshot([Docs() stringByAppendingPathComponent:@"mw1.png"]);
-                @try { id app = [(id)rl_getClass("UIApplication") sharedApplication]; SEL home = NSSelectorFromString(@"_simulateHomeButtonPress");          // to the home screen: the window must stay, with the app live in it
-                    if ([app respondsToSelector:home]) { ((void (*)(id, SEL))objc_msgSend)(app, home); sleep(4); rl_screenshot([Docs() stringByAppendingPathComponent:@"mw2.png"]); } else rl_log(@"[WATCH] no _simulateHomeButtonPress here");
-                } @catch (id e) { rl_log(@"[WATCH] exception: %@", e); }
-            }
-            if ([args containsObject:@"mwbuttons"] || [args containsObject:@"mwclose"]) @autoreleasepool { @try {      // test aid: the buttons of MilkyWay's window, pressed the way UIKit does it (SpringBoard sends the action)
-                uint64_t v = rl_find_view("MWWindowView"); id wv = v ? rl_import(v, 1, 0) : nil; if (!wv) rl_log(@"[WATCH] no MWWindowView on screen");
-                int k = 0; for (NSString *name in !wv ? @[] : [args containsObject:@"mwclose"] ? @[@"closeButton"] : @[@"maxButton", @"minButton", @"minButton", @"closeButton"]) {
-                    UIControl *btn = ((id (*)(id, SEL))objc_msgSend)(wv, NSSelectorFromString(name)); [btn sendActionsForControlEvents:UIControlEventTouchUpInside]; sleep(2);
-                    CGRect fr = [(UIView *)wv frame]; rl_log(@"[WATCH] %@ pressed: window frame {%.0f,%.0f,%.0f,%.0f} in a window: %d", name, fr.origin.x, fr.origin.y, fr.size.width, fr.size.height, [(UIView *)wv window] != nil);
-                    rl_screenshot([Docs() stringByAppendingPathComponent:[NSString stringWithFormat:@"mwb%d.png", ++k]]); }
-            } @catch (id e) { rl_log(@"[WATCH] exception: %@", e); } }
-            if ([args containsObject:@"watch"]) for (int i = 1; i <= 9; i++) {         // test aid: progress while the app sits in the background
-                sleep(10); rl_log(@"[WATCH] %d s after ready: hook calls %@", i * 10, rl_hook_stats());
-                if (i == 1) rl_poke_views("STUIStatusBarStringView");
-                if (i == 2 || i == 8) { rl_dump_views("STUIStatusBarStringView"); rl_screenshot([Docs() stringByAppendingPathComponent:[NSString stringWithFormat:@"shot%d.png", i]]); }
-            }
-        } else app_log("=== done ===");
-        dispatch_async(dispatch_get_main_queue(), ^{ self->_busy = NO; UIApplication.sharedApplication.idleTimerDisabled = g_rl_ready && !g_rl_keepalive;
-            void (^done)(void) = self->_done; self->_done = nil; if (done) done();
-            if (!g_rl_ready) { settled(); return; }       // nothing is holding SpringBoard, so there is nothing to walk back into
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ if (inj_target_alive()) settled(); });       // past this, a relaunch is an ordinary one - unless SpringBoard did not live to see it
-            if (g_rl_keepalive && pref_on(kReturnHome) && UIApplication.sharedApplication.applicationState == UIApplicationStateActive)
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [UIApplication.sharedApplication performSelector:NSSelectorFromString(@"suspend")]; });
-        });
-    });
-}
-@end
 
-extern double g_inj_latest;       // Inject.m
-// The action of the Shortcuts app (Shortcuts.swift): iOS has started the app in the background, without a window.
-void inject_in_background_until(double latest, void (^done)(NSString *why));
-void inject_in_background(void (^done)(NSString *why)) { inject_in_background_until(0, done); }
-BOOL inject_is_busy(void) { return MainViewController.shared.busy; }
-void inject_in_background_until(double latest, void (^done)(NSString *why)) {      // latest: see g_inj_latest; 0 = a shortcut, 16 s from now
+extern double g_inj_latest;
+void inject_in_background_until(double latest, void (^done)(NSString *why)) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        prefs_keep_copy(); MainViewController *c = MainViewController.shared; BOOL unsettled = pref_on(kUnsettled);
-        if (g_rl_ready) { done(nil); return; }
-        if (unsettled && !c.busy) { app_log("[INJ] shortcut: skipped, the last run ended during or just after an injection"); done(T(@"jinsb was closed during an injection or right after it. Open jinsb and tap Inject.")); return; }
+        prefs_keep_copy();
+        MainViewController *controller = MainViewController.shared;
+        if (g_rl_ready) {
+            if (done) done(nil);
+            return;
+        }
+        if (pref_on(kUnsettled) && !controller.busy) {
+            app_log("[INJ] shortcut: skipped, the last run ended during or just after an injection");
+            if (done) done(T(@"jinsb was closed during an injection or right after it. Open jinsb and tap Inject."));
+            return;
+        }
         app_log("[INJ] shortcut: injecting in the background");
-        UIApplication *app = UIApplication.sharedApplication; __block UIBackgroundTaskIdentifier task = [app beginBackgroundTaskWithName:@"inject" expirationHandler:^{ app_log("[INJ] shortcut: iOS ends the background time"); [app endBackgroundTask:task]; task = UIBackgroundTaskInvalid; }];
-        [c loadViewIfNeeded]; g_inj_latest = latest ?: CFAbsoluteTimeGetCurrent() + ([NSProcessInfo.processInfo.arguments containsObject:@"late"] ? 1 : 16);
-        g_unasked = latest != 0 && !c.busy; [c injectThen:^{
+        UIApplication *application = UIApplication.sharedApplication;
+        __block UIBackgroundTaskIdentifier task = [application beginBackgroundTaskWithName:@"inject" expirationHandler:^{
+            app_log("[INJ] shortcut: iOS ends the background time");
+            [application endBackgroundTask:task];
+            task = UIBackgroundTaskInvalid;
+        }];
+        g_inj_latest = latest ?: CFAbsoluteTimeGetCurrent() + ([NSProcessInfo.processInfo.arguments containsObject:@"late"] ? 1 : 16);
+        g_unasked = latest != 0 && !controller.busy;
+        [controller loadViewIfNeeded];
+        [controller injectThen:^{
             g_inj_latest = 0;
             NSString *why = nil;
             if (!g_rl_ready) why = T(@"The injection failed. Open jinsb to see the log.");
-            else if (!g_rl_keepalive && app.applicationState == UIApplicationStateBackground) { rl_hooks_remove_all(); why = T(@"iOS does not let jinsb run in the background. Open jinsb instead."); }
-            done(why); if (task != UIBackgroundTaskInvalid) { [app endBackgroundTask:task]; task = UIBackgroundTaskInvalid; }
+            else if (!g_rl_keepalive && application.applicationState == UIApplicationStateBackground) {
+                dispatch_async(rl_tweak_queue(), ^{ rl_hooks_remove_all(); });
+                why = T(@"iOS does not let jinsb run in the background. Open jinsb instead.");
+            }
+            if (done) done(why);
+            if (task != UIBackgroundTaskInvalid) {
+                [application endBackgroundTask:task];
+                task = UIBackgroundTaskInvalid;
+            }
         }];
     });
 }
+void inject_in_background(void (^done)(NSString *why)) { inject_in_background_until(0, done); }
+
+BOOL inject_is_busy(void) { return MainViewController.shared.busy; }
+
+void kill_in_background(void (^done)(NSString *why)) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        MainViewController *controller = MainViewController.shared;
+        if (controller.busy) {
+            if (done) done(T(@"Fractal is busy. Wait for the current operation to finish."));
+            return;
+        }
+        void (^kill)(void) = ^{
+            dispatch_async(rl_tweak_queue(), ^{
+                script_kill_all();
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [controller runtimeWasKilled];
+                    if (done) done(nil);
+                });
+            });
+        };
+        if (g_rl_ready) {
+            kill();
+        } else {
+            inject_in_background(^(NSString *why) {
+                if (why.length) { if (done) done(why); return; }
+                kill();
+            });
+        }
+    });
+}
+
+@implementation FractalGlassButton
+
+- (void)tintColorDidChange {
+    [UIView performWithoutAnimation:^{
+        [super tintColorDidChange];
+    }];
+}
+
+@end
+
+@interface MainViewController ()
+@property (nonatomic) UILabel *wordmark;
+@property (nonatomic) UIImageView *diamond;
+@property (nonatomic) UILabel *version;
+@property (nonatomic) UILabel *credits;
+@property (nonatomic) FractalRunView *runView;
+@property (nonatomic) UIStackView *idleControls;
+@property (nonatomic) NSLayoutConstraint *idleBottomSpacing;
+@property (nonatomic) NSLayoutConstraint *runBottomSpacing;
+@property (nonatomic) NSLayoutConstraint *runToolbarHeight;
+@property (nonatomic) CGSize controlsLayoutSize;
+@property (nonatomic) UIToolbar *runControls;
+@property (nonatomic) UINavigationBar *settingsBar;
+@property (nonatomic) UIBarButtonItem *settingsItem;
+@property (nonatomic) UIBarButtonItem *refreshItem;
+@property (nonatomic) UIButton *startButton;
+@property (nonatomic) UIButton *respringButton;
+@property (nonatomic) UIBarButtonItem *logCopyButton;
+@property (nonatomic) UIBarButtonItem *shareButton;
+@property (nonatomic) UIBarButtonItem *clearLogsItem;
+@property (nonatomic) UIBarButtonItem *appsItem;
+@property (nonatomic) UISelectionFeedbackGenerator *logCopyFeedback;
+@property (nonatomic, getter=isRunning) BOOL running;
+@property (nonatomic, getter=isInjectionBusy) BOOL injectionBusy;
+@property (nonatomic) NSUInteger controlTransitionVersion;
+@property (nonatomic) CGRect stableContentFrame;
+@property (nonatomic) CGSize stableContentSize;
+@property (nonatomic) NSMutableArray<NSString *> *logMessages;
+@property (nonatomic) NSUInteger displayedLogCount;
+@property (nonatomic, copy) NSString *displayedLogTail;
+@property (nonatomic) BOOL sceneInactive;
+@property (nonatomic) BOOL homeVisible;
+@property (nonatomic) BOOL cardOpen;
+@property (nonatomic) BOOL stopped;
+@property (nonatomic, copy) NSDictionary<NSString *, NSString *> *appliedTweakState;
+@property (nonatomic, copy) void (^completionAfterInject)(void);
+@end
+
+@implementation MainViewController
+
++ (instancetype)shared { static MainViewController *controller; static dispatch_once_t once; dispatch_once(&once, ^{ controller = [self new]; }); return controller; }
+- (void)injectThen:(void (^)(void))done { self.completionAfterInject = done; [self inject]; }
+- (BOOL)busy { return self.isInjectionBusy; }
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    self.view.backgroundColor = UIColor.clearColor;
+    self.logMessages = [NSMutableArray arrayWithArray:[app_log_text() componentsSeparatedByString:@"\n"]];
+    if (self.logMessages.lastObject.length == 0) [self.logMessages removeLastObject];
+    self.displayedLogCount = 0;
+
+    self.runView = [[FractalRunView alloc] initWithFrame:CGRectZero];
+    __weak typeof(self) weakSelf = self;
+    self.runView.selectLogEntry = ^(FractalLogEntry *entry) {
+        [weakSelf showSelectableLog:entry];
+    };
+    self.wordmark = [self label:@"fractal" size:32 weight:UIFontWeightMedium];
+    self.wordmark.font = [UIFont systemFontOfSize:32 weight:UIFontWeightMedium width:UIFontWidthExpanded];
+    self.wordmark.adjustsFontSizeToFitWidth = NO;
+    self.wordmark.bounds = CGRectMake(0, 0, ceil(self.wordmark.intrinsicContentSize.width) + 12,
+                                     ceil(self.wordmark.font.lineHeight) + 6);
+    self.wordmark.accessibilityTraits |= UIAccessibilityTraitHeader;
+    self.diamond = [[UIImageView alloc] initWithImage:[UIImage imageNamed:@"DiamondMark"]];
+    self.diamond.contentMode = UIViewContentModeScaleAspectFit;
+    self.version = [self label:@"iOS 27.0 – 27.2.1" size:16 weight:UIFontWeightMedium];
+    self.credits = [self label:@"by shyalice, jinsb by 34306" size:15 weight:UIFontWeightRegular];
+    self.credits.textColor = [UIColor.whiteColor colorWithAlphaComponent:0.66];
+
+    self.startButton = [self glassButton:@"Start" handler:^(UIAction *action) {
+        [weakSelf inject];
+    }];
+    self.respringButton = [self glassButton:@"Respring" handler:^(UIAction *action) {
+        [weakSelf respringPreview];
+    }];
+    self.respringButton.accessibilityHint = @"Shows whether Respring is available";
+    self.idleControls = [[UIStackView alloc] initWithArrangedSubviews:@[self.startButton, self.respringButton]];
+    self.idleControls.axis = UILayoutConstraintAxisVertical;
+    self.idleControls.alignment = UIStackViewAlignmentCenter;
+    self.idleControls.spacing = 8;
+
+    self.runControls = [[UIToolbar alloc] init];
+    UIBarButtonItem *stop = [[UIBarButtonItem alloc] initWithTitle:@"Stop" style:UIBarButtonItemStylePlain
+                                                           target:self action:@selector(stopInjection)];
+    stop.tintColor = UIColor.systemRedColor;
+
+    self.logCopyButton = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"doc.on.doc"]
+                                                        style:UIBarButtonItemStylePlain target:self action:@selector(copyLogs)];
+    self.logCopyButton.accessibilityLabel = @"Copy logs";
+    self.logCopyFeedback = [UISelectionFeedbackGenerator feedbackGeneratorForView:self.runControls];
+    self.shareButton = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAction
+                                                                    target:self action:@selector(shareLogs:)];
+    self.shareButton.accessibilityLabel = @"Share logs";
+    self.clearLogsItem = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"trash"]
+                                                         style:UIBarButtonItemStylePlain target:self action:@selector(clearLogs)];
+    self.clearLogsItem.accessibilityLabel = @"Clear logs";
+    UIBarButtonItem *apps = [[UIBarButtonItem alloc] initWithTitle:@"Apps" style:UIBarButtonItemStylePlain
+                                                           target:self action:@selector(showApps)];
+    self.appsItem = apps;
+    self.runControls.items = @[stop, UIBarButtonItem.flexibleSpaceItem, self.logCopyButton, self.shareButton, self.clearLogsItem,
+                               UIBarButtonItem.flexibleSpaceItem, apps];
+    [self updateLogActions];
+
+    self.settingsBar = [[UINavigationBar alloc] init];
+    UINavigationItem *header = [[UINavigationItem alloc] initWithTitle:@""];
+    UIBarButtonItem *gear = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"gearshape"]
+                                                          style:UIBarButtonItemStylePlain target:self action:@selector(showSettings)];
+    gear.accessibilityLabel = @"Settings";
+    self.settingsItem = gear;
+    self.refreshItem = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"arrow.clockwise"]
+                                                       style:UIBarButtonItemStylePlain target:self action:@selector(refreshPreview)];
+    self.refreshItem.accessibilityLabel = @"Refresh";
+    self.refreshItem.sharesBackground = NO;
+    self.refreshItem.enabled = NO;
+    header.rightBarButtonItem = gear;
+    self.settingsBar.items = @[header];
+
+    for (UIView *view in @[self.runView, self.diamond, self.wordmark, self.version, self.credits,
+                           self.idleControls, self.runControls, self.settingsBar]) {
+        [self.view addSubview:view];
+    }
+    [self installActionConstraints];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(logsDidChange:)
+                                               name:AppLogDidChange object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(sourcesDidChange:)
+                                               name:SourcesChanged object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(sceneActivityChanged:)
+                                               name:UISceneWillDeactivateNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(sceneActivityChanged:)
+                                               name:UISceneDidActivateNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil
+                                                      queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+        if (g_rl_ready && self.isRunning && !self.stopped && !g_rl_keepalive && !g_inj_local) {
+            app_log("[HOOK] going to the background without keep-alive: hooks removed until the app is opened again");
+            dispatch_async(rl_tweak_queue(), ^{ rl_hooks_remove_all(); });
+        }
+    }];
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillEnterForegroundNotification object:nil
+                                                      queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+        if (g_rl_ready && self.isRunning && !self.stopped && !g_rl_keepalive && !g_inj_local) {
+            dispatch_async(rl_tweak_queue(), ^{ rl_hooks_install_pending(); });
+        }
+    }];
+
+    [self applyVisibility];
+    [self applyControlsWithoutAnimation];
+    [self appendCurrentLogLines];
+
+    NSArray *args = NSProcessInfo.processInfo.arguments;
+    if ([args containsObject:@"inject"]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self inject]; });
+    } else if ([args containsObject:@"respring"]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self respringPreview]; });
+    } else if (pref_on(kInjectOnLaunch) && !pref_on(kUnsettled)) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self inject]; });
+    } else if (pref_on(kInjectOnLaunch) && pref_on(kUnsettled)) {
+        app_log("[INJ] inject on launch skipped: the last run ended during or just after an injection");
+    }
+}
+
+- (void)dealloc {}
+
+- (UIStatusBarStyle)preferredStatusBarStyle {
+    return UIStatusBarStyleLightContent;
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    keep_still_here();
+    self.homeVisible = YES;
+    [self updateLogActivity];
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self updateRefreshVisibility];
+}
+
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    self.homeVisible = NO;
+    [self updateLogActivity];
+}
+
+- (void)sceneActivityChanged:(NSNotification *)notification {
+    UIWindow *window = self.tabBarController.viewIfLoaded.window ?: self.view.window;
+    if (notification.object != window.windowScene) return;
+    self.sceneInactive = [notification.name isEqualToString:UISceneWillDeactivateNotification];
+    [self updateLogActivity];
+}
+
+- (void)updateLogActivity {
+    self.runView.active = self.isRunning && !self.sceneInactive && (self.homeVisible || self.cardOpen);
+}
+
+- (UILabel *)label:(NSString *)text size:(CGFloat)size weight:(UIFontWeight)weight {
+    UILabel *label = [[UILabel alloc] init];
+    label.text = text;
+    label.textColor = UIColor.whiteColor;
+    label.textAlignment = NSTextAlignmentCenter;
+    label.font = [UIFont systemFontOfSize:size weight:weight];
+    label.adjustsFontSizeToFitWidth = YES;
+    label.minimumScaleFactor = 0.72;
+    label.baselineAdjustment = UIBaselineAdjustmentAlignCenters;
+    return label;
+}
+
+- (UIButton *)glassButton:(NSString *)title handler:(UIActionHandler)handler {
+    UIButtonConfiguration *configuration = [UIButtonConfiguration glassButtonConfiguration];
+    configuration.buttonSize = UIButtonConfigurationSizeLarge;
+    configuration.title = title;
+    UIAction *action = [UIAction actionWithTitle:title image:nil identifier:nil handler:handler];
+    FractalGlassButton *button = [[FractalGlassButton alloc] initWithFrame:CGRectZero];
+    button.configuration = configuration;
+    [button addAction:action forControlEvents:UIControlEventPrimaryActionTriggered];
+    return button;
+}
+
+- (void)installActionConstraints {
+    self.idleControls.translatesAutoresizingMaskIntoConstraints = NO;
+    self.runControls.translatesAutoresizingMaskIntoConstraints = NO;
+    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    NSLayoutConstraint *toolbarWidth = [self.runControls.widthAnchor constraintEqualToAnchor:safe.widthAnchor];
+    toolbarWidth.priority = UILayoutPriorityRequired - 1;
+    self.idleBottomSpacing = [self.idleControls.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-17];
+    self.runBottomSpacing = [self.runControls.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-17];
+    self.runToolbarHeight = [self.runControls.heightAnchor constraintEqualToConstant:[self.runControls sizeThatFits:CGSizeMake(480, 0)].height];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.idleControls.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
+        [self.idleControls.leadingAnchor constraintGreaterThanOrEqualToAnchor:safe.leadingAnchor],
+        [self.idleControls.trailingAnchor constraintLessThanOrEqualToAnchor:safe.trailingAnchor],
+        self.idleBottomSpacing,
+        [self.runControls.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
+        [self.runControls.widthAnchor constraintLessThanOrEqualToConstant:480],
+        [self.runControls.widthAnchor constraintLessThanOrEqualToAnchor:safe.widthAnchor],
+        toolbarWidth, self.runBottomSpacing, self.runToolbarHeight
+    ]];
+}
+
+- (void)viewWillLayoutSubviews {
+    [super viewWillLayoutSubviews];
+    CGSize size = self.view.bounds.size;
+    if (!CGSizeEqualToSize(self.controlsLayoutSize, size)) {
+        self.controlsLayoutSize = size;
+        BOOL compact = size.height < 500;
+        self.idleControls.axis = compact ? UILayoutConstraintAxisHorizontal : UILayoutConstraintAxisVertical;
+        self.idleBottomSpacing.constant = compact ? -8 : -17;
+        self.runBottomSpacing.constant = compact ? -8 : -17;
+        self.runToolbarHeight.constant = [self.runControls sizeThatFits:CGSizeMake(MIN(480, size.width), 0)].height;
+    }
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [UIView performWithoutAnimation:^{ [self arrangeViews]; }];
+}
+
+- (CGRect)unobstructedContentFrame {
+    CGRect bounds = self.view.bounds;
+    UITabBarController *tabs = self.tabBarController;
+    BOOL presenting = self.presentedViewController || tabs.presentedViewController ||
+                      self.transitionCoordinator.isAnimated || tabs.transitionCoordinator.isAnimated;
+    if (presenting && CGSizeEqualToSize(self.stableContentSize, bounds.size) && !CGRectIsEmpty(self.stableContentFrame)) {
+        return self.stableContentFrame;
+    }
+
+    CGRect content = UIEdgeInsetsInsetRect(bounds, self.view.safeAreaInsets);
+    if (tabs.viewIfLoaded && !CGRectIsEmpty(tabs.contentLayoutGuide.layoutFrame)) {
+        CGRect guide = [tabs.view convertRect:tabs.contentLayoutGuide.layoutFrame toView:self.view];
+        CGRect intersection = CGRectIntersection(content, guide);
+        if (!CGRectIsEmpty(intersection)) {
+            content = intersection;
+        }
+    }
+    if (!presenting && !CGRectIsEmpty(content)) {
+        self.stableContentSize = bounds.size;
+        self.stableContentFrame = content;
+    }
+    return content;
+}
+
+- (void)arrangeViews {
+    CGRect bounds = self.view.bounds;
+    CGRect content = [self unobstructedContentFrame];
+    CGFloat width = bounds.size.width;
+    CGFloat height = bounds.size.height;
+    CGFloat usableWidth = content.size.width;
+    CGFloat centerX = CGRectGetMidX(content);
+    CGFloat contentTop = CGRectGetMinY(content);
+    BOOL compactHeight = content.size.height < 500;
+    CGFloat headerInset = MAX(22, (usableWidth - 610) / 2);
+    CGFloat barInset = MAX(0, headerInset - 16);
+    CGFloat headerWidth = MAX(0, usableWidth - 2 * barInset);
+    CGFloat headerHeight = [self.settingsBar sizeThatFits:CGSizeMake(headerWidth, 0)].height;
+    self.settingsBar.frame = CGRectMake(centerX - headerWidth / 2, contentTop, headerWidth, headerHeight);
+
+    CGFloat idleTop = CGRectGetMinY([self.idleControls convertRect:self.idleControls.bounds toView:self.view]);
+    CGFloat actionY = CGRectGetMinY([self.runControls convertRect:self.runControls.bounds toView:self.view]);
+
+    CGFloat headerTop = contentTop + (compactHeight ? 4 : 15);
+    CGFloat panelTop = headerTop + (compactHeight ? 70 : 108);
+    CGFloat panelHeight = MAX(0, height - panelTop);
+    self.runView.bounds = CGRectMake(0, 0, width, panelHeight);
+    self.runView.center = CGPointMake(width / 2, panelTop + panelHeight / 2);
+    self.runView.actionTop = actionY - panelTop;
+    CGFloat wordHeight = self.wordmark.bounds.size.height;
+    CGFloat wordLeft = CGRectGetMinX(content) + headerInset;
+    CGFloat wordWidth = self.wordmark.bounds.size.width;
+    CGFloat compactBarInset = self.isRunning ? 120 : 66;
+    CGFloat infoRight = compactHeight ? CGRectGetMaxX(self.settingsBar.frame) - compactBarInset : CGRectGetMaxX(content) - headerInset;
+    CGFloat infoWidth = MAX(0, infoRight - wordLeft - wordWidth - 12);
+    CGFloat versionWidth = MIN(infoWidth, ceil(self.version.intrinsicContentSize.width) + 4);
+    CGFloat creditWidth = MIN(infoWidth, ceil(self.credits.intrinsicContentSize.width) + 4);
+    CGFloat infoLineHeight = ceil(MAX(self.version.font.lineHeight, self.credits.font.lineHeight)) + 4;
+    self.version.bounds = CGRectMake(0, 0, versionWidth, infoLineHeight);
+    self.credits.bounds = CGRectMake(0, 0, creditWidth, infoLineHeight);
+    CGFloat infoY;
+    if (self.isRunning) {
+        CGFloat logoWidth = compactHeight ? 68 : 111;
+        CGFloat logoHeight = logoWidth * 112 / 124;
+        self.wordmark.center = CGPointMake(wordLeft + wordWidth / 2, headerTop + (compactHeight ? 15.5 : 19.5));
+        self.diamond.frame = CGRectMake(wordLeft + (wordWidth - logoWidth) / 2, headerTop + (compactHeight ? 8 : 14),
+                                        logoWidth, logoHeight);
+
+        infoY = (compactHeight ? headerTop + 9 : CGRectGetMaxY(self.settingsBar.frame) + 4) + infoLineHeight / 2;
+        self.version.center = CGPointMake(infoRight - versionWidth / 2, infoY);
+        self.credits.center = CGPointMake(infoRight - creditWidth / 2, infoY + infoLineHeight - 1);
+    } else {
+        CGFloat titleY = compactHeight ? MAX(contentTop + 6, (contentTop + idleTop) / 2 - 54)
+                                       : MIN(height * 0.38, idleTop - 150);
+        CGFloat logoWidth = compactHeight ? 87 : 118;
+        CGFloat logoHeight = logoWidth * 112 / 124;
+        self.wordmark.center = CGPointMake(centerX, titleY + wordHeight / 2);
+        self.diamond.frame = CGRectMake(centerX - logoWidth / 2, titleY + (compactHeight ? 4 : 12), logoWidth, logoHeight);
+        infoY = titleY + (compactHeight ? 75 : 103) + infoLineHeight / 2;
+        self.version.center = CGPointMake(centerX, infoY);
+        self.credits.center = CGPointMake(centerX, infoY + infoLineHeight - 1);
+    }
+    [self.runView layoutIfNeeded];
+}
+
+- (void)applyVisibility {
+    BOOL running = self.isRunning;
+    self.runView.alpha = running ? 1 : 0;
+    self.runView.transform = running || UIAccessibilityIsReduceMotionEnabled() ? CGAffineTransformIdentity
+                                                                                : CGAffineTransformMakeTranslation(0, 24);
+    [self updateLogActivity];
+    self.runView.accessibilityElementsHidden = !running;
+}
+
+- (void)applyControlsWithoutAnimation {
+    self.controlTransitionVersion++;
+    [self setVisibleControls];
+    self.idleControls.userInteractionEnabled = !self.isRunning;
+    self.runControls.userInteractionEnabled = self.isRunning;
+}
+
+- (void)setVisibleControls {
+    self.runControls.hidden = !self.isRunning;
+    self.runControls.alpha = self.isRunning ? 1 : 0;
+    self.idleControls.hidden = self.isRunning;
+    self.idleControls.alpha = self.isRunning ? 0 : 1;
+}
+
+- (void)transitionControls {
+    NSUInteger version = ++self.controlTransitionVersion;
+    self.idleControls.userInteractionEnabled = NO;
+    self.runControls.userInteractionEnabled = NO;
+    self.runControls.hidden = NO;
+    self.idleControls.hidden = NO;
+    [UIView animateWithDuration:0.36 delay:0
+                        options:UIViewAnimationOptionCurveEaseInOut | UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{
+        self.runControls.alpha = self.isRunning ? 1 : 0;
+        self.idleControls.alpha = self.isRunning ? 0 : 1;
+    } completion:^(BOOL finished) {
+        if (version == self.controlTransitionVersion) {
+            [self setVisibleControls];
+            self.idleControls.userInteractionEnabled = !self.isRunning;
+            self.runControls.userInteractionEnabled = self.isRunning;
+        }
+    }];
+}
+
+- (void)animateLayoutOver:(NSTimeInterval)duration completion:(void (^)(void))completion {
+    if (UIAccessibilityIsReduceMotionEnabled()) {
+        [self applyVisibility];
+        [self applyControlsWithoutAnimation];
+        [self arrangeViews];
+        if (completion) completion();
+        return;
+    }
+    [self transitionControls];
+    [UIView animateWithDuration:duration delay:0
+                        options:UIViewAnimationOptionCurveEaseInOut | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+                     animations:^{
+        [self applyVisibility];
+        [self arrangeViews];
+    } completion:^(BOOL finished) {
+        if (completion) completion();
+    }];
+}
+
+- (void)animateLayoutOver:(NSTimeInterval)duration {
+    [self animateLayoutOver:duration completion:nil];
+}
+
+- (void)appendCurrentLogLines {
+    NSArray<NSString *> *lines = [app_log_text() componentsSeparatedByString:@"\n"];
+    if (lines.lastObject.length == 0) lines = [lines subarrayWithRange:NSMakeRange(0, lines.count - 1)];
+    NSString *tail = lines.lastObject ?: @"";
+    BOOL retainedPrefixChanged = self.logMessages.count > 0 && lines.count > 0 &&
+        ![self.logMessages.firstObject isEqualToString:lines.firstObject];
+    BOOL retainedTailChanged = self.displayedLogTail.length > 0 && ![self.displayedLogTail isEqualToString:tail];
+    if (lines.count < self.displayedLogCount || retainedPrefixChanged ||
+        (lines.count == self.displayedLogCount && retainedTailChanged)) {
+        [self.runView resetLogs];
+        [self.logMessages removeAllObjects];
+        self.displayedLogCount = 0;
+        self.displayedLogTail = nil;
+    }
+    if (lines.count == self.displayedLogCount) return;
+    NSMutableArray<FractalLogEntry *> *entries = [NSMutableArray array];
+    for (NSUInteger index = self.displayedLogCount; index < lines.count; index++) {
+        NSString *line = lines[index];
+        if (!line.length) continue;
+        FractalLogKind kind = ([line hasPrefix:@"==="] || [line containsString:@"RESULT:"] || [line containsString:@"started"])
+            ? FractalLogKindStep : FractalLogKindInfo;
+        FractalLogEntry *entry = [[FractalLogEntry alloc] initWithMessage:line kind:kind];
+        [entries addObject:entry];
+        [self.logMessages addObject:line];
+    }
+    self.displayedLogCount = lines.count;
+    self.displayedLogTail = tail;
+    if (entries.count) [self.runView appendLogEntries:entries];
+    [self updateLogActions];
+}
+
+- (void)logsDidChange:(NSNotification *)notification {
+    if (!self.isRunning && !self.viewIfLoaded.window) return;
+    dispatch_async(dispatch_get_main_queue(), ^{ [self appendCurrentLogLines]; });
+}
+
+- (void)startInjection {
+    if (self.cardOpen || self.isRunning || self.isInjectionBusy) return;
+    [self beginFreshSession];
+    self.running = YES;
+    [self updateRefreshVisibility];
+    [self updateLogActions];
+    [self animateLayoutOver:0.49];
+    [self inject];
+}
+
+- (void)appendSessionLogs:(NSArray<FractalLogEntry *> *)entries {
+    BOOL hadLogs = self.logMessages.count > 0;
+    for (FractalLogEntry *entry in entries) {
+        [self.logMessages addObject:entry.message];
+    }
+    [self.runView appendLogEntries:entries];
+    if (!hadLogs) [self updateLogActions];
+}
+
+- (void)inject {
+    if (self.cardOpen || self.isInjectionBusy) return;
+    if (g_rl_ready) {
+        if (self.stopped) {
+            [self resumeStoppedRuntime];
+            return;
+        }
+        [self appendCurrentLogLines];
+        self.running = YES;
+        [self updateRefreshVisibility];
+        [self animateLayoutOver:0.34];
+        return;
+    }
+    [self beginFreshSession];
+    self.injectionBusy = YES;
+    self.running = YES;
+    self.stopped = NO;
+    self.startButton.enabled = NO;
+    self.startButton.accessibilityValue = @"Starting";
+    set_pref(kUnsettled, YES);
+    keep_injecting(!g_unasked);
+    g_unasked = NO;
+    UIApplication.sharedApplication.idleTimerDisabled = YES;
+    [self updateRefreshVisibility];
+    [self animateLayoutOver:0.34];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        app_log("[INJ] Preparing kernel R/W");
+        int kernelResult = kernel_run(inject_hook);
+        app_log(kernelResult == 0 ? "[INJ] Kernel R/W phase complete" : "[INJ] Kernel R/W phase failed");
+        extern int g_inj_armed;
+        extern int inject_target_phase2(void);
+        if (g_inj_armed) {
+            app_log("[INJ] Preparing target phase 2");
+            int phase2Result = inject_target_phase2();
+            app_log(phase2Result == 0 ? "[INJ] Target phase 2 complete" : "[INJ] Target phase 2 failed");
+        }
+        app_log("[INJ] Starting tweak runtime");
+        int error = kernelResult || !g_inj_ready || rl_start();
+        if (!error) {
+            app_log("[INJ] Acquiring keep-alive");
+            rl_keepalive();
+            keep_injected();
+            if ([NSProcessInfo.processInfo.arguments containsObject:@"selftest"]) rl_selftest();
+            app_log("=== ready ===");
+            rl_log(@"Keep this app open in the background: closing it or a respring removes the tweaks.");
+        } else {
+            app_log("[INJ] RESULT: bootstrap failed");
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.injectionBusy = NO;
+            self.startButton.enabled = YES;
+            self.startButton.accessibilityValue = nil;
+            if (error) {
+                self.running = NO;
+                settled();
+                UIApplication.sharedApplication.idleTimerDisabled = NO;
+            } else {
+                [self.runView setPreviewComplete:YES animated:YES];
+                self.appliedTweakState = [self currentTweakState];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                    settled();
+                });
+                if (g_rl_keepalive && pref_on(kReturnHome) && UIApplication.sharedApplication.applicationState == UIApplicationStateActive) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        [UIApplication.sharedApplication performSelector:NSSelectorFromString(@"suspend")];
+                    });
+                }
+            }
+            [self appendCurrentLogLines];
+            [self updateRefreshVisibility];
+            [self animateLayoutOver:0.28];
+            void (^done)(void) = self.completionAfterInject;
+            self.completionAfterInject = nil;
+            if (done) done();
+        });
+    });
+}
+
+- (NSDictionary<NSString *, NSString *> *)currentTweakState {
+    NSMutableDictionary *state = [NSMutableDictionary dictionary];
+    for (NSString *name in rl_tweak_names()) state[name] = [NSString stringWithFormat:@"%d", rl_tweak_on(name)];
+    for (NSDictionary *package in sources_installed()) {
+        NSString *identifier = package[@"id"];
+        if ([identifier isKindOfClass:NSString.class] && identifier.length) {
+            state[identifier] = [NSString stringWithFormat:@"%d|%@", rl_tweak_on(identifier), package[@"version"] ?: @""];
+        }
+    }
+    return state;
+}
+
+- (void)beginFreshSession {
+    [self clearSessionLogState];
+    [self.runView setPreviewComplete:NO animated:NO];
+    [self updateLogActions];
+}
+
+- (void)runtimeWasKilled {
+    self.injectionBusy = NO;
+    self.running = NO;
+    self.stopped = YES;
+    self.appliedTweakState = nil;
+    UIApplication.sharedApplication.idleTimerDisabled = NO;
+    [self clearSessionLogState];
+    [self updateRefreshVisibility];
+    [self updateLogActions];
+    [self animateLayoutOver:0.28];
+}
+
+- (void)clearSessionLogState {
+    reset_persisted_log();
+    [self.logMessages removeAllObjects];
+    self.displayedLogCount = 0;
+    self.displayedLogTail = nil;
+    [self.runView resetLogs];
+    [self updateLogActions];
+}
+
+- (void)resumeStoppedRuntime {
+    if (self.cardOpen || self.injectionBusy || !g_rl_ready) return;
+    self.injectionBusy = YES;
+    self.startButton.enabled = NO;
+    app_log("[INJ] resuming stopped tweak runtime");
+    dispatch_async(rl_tweak_queue(), ^{
+        BOOL ok = script_reload_all();
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.injectionBusy = NO;
+            self.startButton.enabled = YES;
+            self.startButton.accessibilityValue = nil;
+            self.running = YES;
+            self.stopped = NO;
+            if (ok) self.appliedTweakState = [self currentTweakState];
+            else app_log("[INJ] resume completed with tweak errors");
+            [self.runView setPreviewComplete:YES animated:YES];
+            app_log("[INJ] stopped tweak runtime resumed");
+            [self appendCurrentLogLines];
+            [self updateRefreshVisibility];
+            [self animateLayoutOver:0.28];
+            void (^done)(void) = self.completionAfterInject;
+            self.completionAfterInject = nil;
+            if (done) done();
+        });
+    });
+}
+
+- (void)stopInjection {
+    if (self.cardOpen || self.injectionBusy || !g_rl_ready) return;
+    self.injectionBusy = YES;
+    self.startButton.enabled = NO;
+    keep_stopping();
+    [self clearSessionLogState];
+    app_log("[INJ] stopping: opening SpringBoard hook gate");
+    dispatch_async(rl_tweak_queue(), ^{
+        script_set_runtime_stopped(YES);
+        app_log("[INJ] opening SpringBoard hook gate");
+        rl_hooks_remove_all();
+        BOOL hooksSafe = YES;
+        rl_stop_keepalive();
+        UIApplication.sharedApplication.idleTimerDisabled = NO;
+        app_log("[INJ] stop cleanup complete");
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.injectionBusy = NO;
+            self.startButton.enabled = YES;
+            self.running = NO;
+            self.stopped = YES;
+            self.appliedTweakState = [self currentTweakState];
+            [self updateLogActions];
+            [self.runView setPreviewComplete:YES animated:YES];
+            [self updateRefreshVisibility];
+            [self animateLayoutOver:0.34 completion:^{
+                if (hooksSafe) [self clearSessionLogState];
+            }];
+        });
+    });
+}
+
+- (void)updateRefreshVisibility {
+    BOOL dirty = self.isRunning && self.appliedTweakState && ![self.appliedTweakState isEqualToDictionary:[self currentTweakState]];
+    self.refreshItem.enabled = dirty && !self.isInjectionBusy;
+    NSArray<UIBarButtonItem *> *items = self.isRunning ? @[self.settingsItem, self.refreshItem] : @[self.settingsItem];
+    [self.settingsBar.topItem setRightBarButtonItems:items animated:!UIAccessibilityIsReduceMotionEnabled()];
+    self.appsItem.enabled = self.isRunning && !self.isInjectionBusy && g_rl_ready;
+}
+
+- (void)sourcesDidChange:(NSNotification *)notification {
+    if (self.isRunning) [self updateRefreshVisibility];
+}
+
+- (void)refreshPreview {
+    if (self.cardOpen || !self.isRunning || self.injectionBusy || !g_rl_ready) return;
+    self.refreshItem.enabled = NO;
+    app_log("[INJ] refreshing changed tweak state and active hooks");
+    dispatch_async(rl_tweak_queue(), ^{
+        BOOL ok = script_reload_all();
+        dispatch_async(dispatch_get_main_queue(), ^{
+            app_log(ok ? "[INJ] refresh complete" : "[INJ] refresh completed with tweak errors");
+            if (ok) self.appliedTweakState = [self currentTweakState];
+            [self appendCurrentLogLines];
+            [self updateRefreshVisibility];
+        });
+    });
+}
+
+- (NSString *)logText {
+    return [self.logMessages componentsJoinedByString:@"\n"];
+}
+
+- (void)updateLogActions {
+    BOOL hasLogs = self.logMessages.count > 0;
+    self.logCopyButton.enabled = hasLogs;
+    self.shareButton.enabled = hasLogs;
+    self.clearLogsItem.enabled = hasLogs;
+}
+
+- (void)clearLogs {
+    if (self.cardOpen || self.logMessages.count == 0) return;
+    reset_persisted_log();
+    [self.logMessages removeAllObjects];
+    [self.runView resetLogs];
+    self.displayedLogCount = 0;
+    [self updateLogActions];
+    UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, @"Logs cleared");
+}
+
+- (void)copyLogs {
+    if (self.cardOpen || self.logMessages.count == 0) {
+        return;
+    }
+    UIPasteboard.generalPasteboard.string = [self logText];
+    [self.logCopyFeedback selectionChanged];
+    UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, @"Logs copied");
+}
+
+- (void)shareLogs:(UIBarButtonItem *)sender {
+    if (self.cardOpen || self.logMessages.count == 0) {
+        return;
+    }
+    UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[[self logText]]
+                                                                         applicationActivities:nil];
+    share.popoverPresentationController.sourceItem = sender;
+    [self presentViewController:share animated:YES completion:nil];
+}
+
+- (void)showSelectableLog:(FractalLogEntry *)entry {
+    if (self.cardOpen) return;
+    NSString *text = entry ? entry.message : [self logText];
+    if (text.length == 0) {
+        return;
+    }
+
+    UIViewController *reader = [[UIViewController alloc] init];
+    UITextView *textView = [[UITextView alloc] initWithFrame:CGRectZero textContainer:nil];
+    textView.backgroundColor = UIColor.systemBackgroundColor;
+    textView.textColor = UIColor.labelColor;
+    textView.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleBody]
+                     scaledFontForFont:[UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightRegular]];
+    textView.adjustsFontForContentSizeCategory = YES;
+    textView.editable = NO;
+    textView.selectable = YES;
+    textView.textContainer.lineBreakMode = NSLineBreakByWordWrapping;
+    textView.textContainer.widthTracksTextView = YES;
+    textView.textContainerInset = UIEdgeInsetsMake(12, 12, 12, 12);
+    textView.text = text;
+    textView.selectedRange = NSMakeRange(0, 0);
+    textView.accessibilityLabel = entry ? @"Log entry" : @"Session logs";
+    reader.view = textView;
+    reader.title = entry ? @"Log Entry" : @"Logs";
+    reader.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                                                                                            target:self action:@selector(closeLogReader)];
+    UINavigationController *navigation = [[UINavigationController alloc] initWithRootViewController:reader];
+    navigation.modalPresentationStyle = UIModalPresentationPageSheet;
+    [self presentViewController:navigation animated:YES completion:nil];
+}
+
+- (void)closeLogReader {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)respringPreview {
+    if (self.cardOpen) return;
+    settled();
+    keep_stopping();
+    respring_present(self);
+}
+
+- (void)showPreviewAlertWithTitle:(NSString *)title message:(NSString *)message button:(NSString *)button {
+    if (self.cardOpen || self.presentedViewController || self.tabBarController.presentedViewController || !self.view.window) return;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message
+                                                             preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:button style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)beginCardPresentation {
+    self.cardOpen = YES;
+    self.view.accessibilityElementsHidden = YES;
+    [(FractalTabBarController *)self.tabBarController setCardPresented:YES];
+    self.runView.behindCard = YES;
+    [self updateLogActivity];
+}
+
+- (void)endCardPresentation {
+    self.cardOpen = NO;
+    self.view.accessibilityElementsHidden = NO;
+    FractalWindow *window = (FractalWindow *)self.view.window;
+    if ([window isKindOfClass:FractalWindow.class]) window.modalTouchView = nil;
+    [(FractalTabBarController *)self.tabBarController setCardPresented:NO];
+    self.runView.behindCard = NO;
+    [self updateLogActivity];
+}
+
+- (void)showSettings {
+    FractalTabBarController *tabs = (FractalTabBarController *)self.tabBarController;
+    UIViewController *presenter = tabs ?: self;
+    if (self.cardOpen || presenter.presentedViewController) return;
+    __weak FractalTabBarController *weakTabs = tabs;
+    FractalSettingsViewController *settings = [[FractalSettingsViewController alloc] initWithPalette:tabs.homePalette
+                                                                                           onChange:^(FractalPalette palette) {
+        weakTabs.homePalette = palette;
+    }];
+    __weak typeof(self) weakSelf = self;
+    settings.onClose = ^{ [weakSelf endCardPresentation]; };
+    [self beginCardPresentation];
+    [settings loadViewIfNeeded];
+    FractalWindow *window = (FractalWindow *)self.view.window;
+    if ([window isKindOfClass:FractalWindow.class]) window.modalTouchView = settings.view;
+    [presenter presentViewController:settings animated:NO completion:nil];
+}
+
+- (void)showApps {
+    if (self.cardOpen || self.presentedViewController || self.isInjectionBusy || !g_rl_ready) {
+        return;
+    }
+    NSURL *support = [NSFileManager.defaultManager URLForDirectory:NSApplicationSupportDirectory inDomain:NSUserDomainMask
+                                                appropriateForURL:nil create:YES error:NULL];
+    NSURL *file = [support URLByAppendingPathComponent:@"fractal-apps.plist"];
+    FractalAppCatalog *catalog = [[FractalAppCatalog alloc] initWithApps:@[] fileURL:file];
+    __weak typeof(self) weakSelf = self;
+    FractalAppsViewController *apps = [[FractalAppsViewController alloc] initWithPalette:[(FractalTabBarController *)self.tabBarController homePalette]
+                                                                                   catalog:catalog
+                                                                                   onInject:^(FractalApp *app, NSArray<NSString *> *enabled, void (^done)(BOOL success, NSString *message)) {
+        app_log([[NSString stringWithFormat:@"[APPS] request %@ (%@)", app.name, app.bundleIdentifier] UTF8String]);
+        @try {
+            NSArray<NSDictionary *> *packages = app_tweaks(app.bundleIdentifier);
+            app_log([[NSString stringWithFormat:@"[APPS] selected %lu tweak(s)", (unsigned long)packages.count] UTF8String]);
+            for (NSDictionary *package in packages) {
+                NSString *identifier = [package[@"id"] isKindOfClass:NSString.class] ? package[@"id"] : nil;
+                if (!identifier.length) continue;
+                NSString *name = [package[@"name"] isKindOfClass:NSString.class] ? package[@"name"] : identifier;
+                rl_tweak_set(identifier, [enabled containsObject:name]);
+            }
+        } @catch (id exception) {
+            NSString *message = [NSString stringWithFormat:@"Could not prepare app tweaks: %@", exception];
+            app_log([[NSString stringWithFormat:@"[APPS] %@", message] UTF8String]);
+            done(NO, message);
+            return;
+        }
+        app_log([[NSString stringWithFormat:@"[APPS] injecting %@", app.name] UTF8String]);
+        app_inject(app.bundleIdentifier, ^(NSString *error) {
+            if (error) app_log([[NSString stringWithFormat:@"[APPS] %@", error] UTF8String]);
+            else app_log([[NSString stringWithFormat:@"[APPS] tweaks running in %@", app.name] UTF8String]);
+            done(error == nil, error);
+        });
+        (void)weakSelf;
+    }];
+    [apps loadViewIfNeeded];
+    FractalWindow *window = (FractalWindow *)self.view.window;
+    if ([window isKindOfClass:FractalWindow.class]) window.modalTouchView = apps.view;
+    apps.onClose = ^{
+        if ([window isKindOfClass:FractalWindow.class]) window.modalTouchView = nil;
+        [weakSelf endCardPresentation];
+    };
+    [self beginCardPresentation];
+    [self presentViewController:apps animated:NO completion:nil];
+    __weak FractalAppsViewController *weakApps = apps;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSArray<TargetApp *> *targets = app_list();
+        NSMutableDictionary<NSString *, NSMutableArray<NSDictionary *> *> *packagesByApp = [NSMutableDictionary dictionary];
+        NSMutableSet<NSString *> *seen = [NSMutableSet set];
+        for (NSDictionary *package in sources_installed()) {
+            NSString *bundle = [package[@"app"] isKindOfClass:NSString.class] ? package[@"app"] : nil;
+            if (!bundle.length || !rl_device_fits(package[@"only"])) continue;
+            if (!packagesByApp[bundle]) packagesByApp[bundle] = [NSMutableArray array];
+            [packagesByApp[bundle] addObject:package];
+        }
+        NSMutableArray<FractalApp *> *cards = [NSMutableArray array];
+        for (TargetApp *target in targets) {
+            NSArray<NSDictionary *> *packages = packagesByApp[target.bundle] ?: @[];
+            [seen addObject:target.bundle];
+            NSMutableArray<NSString *> *names = [NSMutableArray array];
+            for (NSDictionary *package in packages) [names addObject:package[@"name"] ?: package[@"id"]];
+            NSUInteger color = 0x5D67B8 ^ target.bundle.hash;
+            NSString *symbol = [target.bundle containsString:@"safari"] ? @"safari.fill" :
+                               [target.bundle containsString:@"youtube"] ? @"play.fill" :
+                               [target.bundle containsString:@"telegram"] ? @"paperplane.fill" : @"app.fill";
+            [cards addObject:[[FractalApp alloc] initWithName:target.name ?: target.bundle bundle:target.bundle
+                                                            symbol:symbol color:color tweaks:names]];
+        }
+
+
+        for (NSString *bundle in packagesByApp) {
+            if ([seen containsObject:bundle]) continue;
+            NSArray<NSDictionary *> *packages = packagesByApp[bundle];
+            NSMutableArray<NSString *> *names = [NSMutableArray array];
+            for (NSDictionary *package in packages) [names addObject:package[@"name"] ?: package[@"id"]];
+            [cards addObject:[[FractalApp alloc] initWithName:bundle bundle:bundle symbol:@"app.fill"
+                                                             color:(0x5D67B8 ^ bundle.hash) tweaks:names]];
+        }
+        FractalAppCatalog *loaded = [[FractalAppCatalog alloc] initWithApps:cards fileURL:file];
+        for (FractalApp *app in cards) {
+            NSMutableArray<NSString *> *enabledNames = [NSMutableArray array];
+            for (NSDictionary *package in packagesByApp[app.bundleIdentifier]) {
+                NSString *name = package[@"name"] ?: package[@"id"];
+                if (rl_tweak_on(package[@"id"])) [enabledNames addObject:name];
+            }
+            [loaded seedEnabledTweaks:enabledNames forApp:app];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakApps setCatalog:loaded animated:YES]; });
+
+
+        for (FractalApp *app in cards) {
+            UIImage *icon = FractalLoadAppIcon(app.bundleIdentifier);
+            if (!icon) continue;
+            NSString *bundle = [app.bundleIdentifier copy];
+            dispatch_async(dispatch_get_main_queue(), ^{ [weakApps setIcon:icon forBundleIdentifier:bundle]; });
+        }
+    });
+}
+
+@end

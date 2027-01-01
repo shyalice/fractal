@@ -1,10 +1,10 @@
-//  AppsUI.m - the "Apps" tab: choose an app, choose its tweaks, inject. (The work: AppInject.m.)
+
 #import "AppInject.h"
 #import "Bridge.h"
 #import "Prefs.h"
 #import "Sources.h"
 
-// The icons come from SpringBoard once per app and are kept as files; a row shows a placeholder until its icon is there.
+
 static UIImage *fitted(UIImage *i) {
     CGRect r = CGRectMake(0, 0, 36, 36); return [[[UIGraphicsImageRenderer alloc] initWithSize:r.size] imageWithActions:^(UIGraphicsImageRendererContext *c) { [[UIBezierPath bezierPathWithRoundedRect:r cornerRadius:8] addClip]; [i drawInRect:r]; }];
 }
@@ -21,7 +21,7 @@ static UIImage *app_icon(NSString *bundle, void (^later)(UIImage *)) {
     return blank;
 }
 
-// ---------------- one app ----------------
+
 @interface AppPageController : UITableViewController
 - (instancetype)initWithBundle:(NSString *)bundle name:(NSString *)name;
 @end
@@ -35,7 +35,7 @@ static UIImage *app_icon(NSString *bundle, void (^later)(UIImage *)) {
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { return 2; }
 - (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s { return s ? 1 : MAX(_tweaks.count, 1); }
 - (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)s { return s ? nil : T(@"Tweaks"); }
-- (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)s { return s ? T(@"The tweaks stay until the app is closed. Keep jinsb open in the background.") : nil; }
+- (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)s { return s ? T(@"Source tweaks can stay active in SpringBoard after Fractal closes when Stay without Fractal is enabled.") : nil; }
 - (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
     if (ip.section) {
@@ -66,7 +66,7 @@ static UIImage *app_icon(NSString *bundle, void (^later)(UIImage *)) {
 }
 @end
 
-// ---------------- the apps ----------------
+
 @implementation AppsViewController { NSArray<TargetApp *> *_with, *_others; }
 - (instancetype)init { return [super initWithStyle:UITableViewStyleInsetGrouped]; }
 - (void)viewDidLoad { [super viewDidLoad]; self.title = T(@"Apps"); [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(reload) name:SourcesChanged object:nil]; }
@@ -74,12 +74,9 @@ static UIImage *app_icon(NSString *bundle, void (^later)(UIImage *)) {
 - (void)reload {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSArray<TargetApp *> *all = app_list(); NSMutableArray *with = [NSMutableArray array], *others = [NSMutableArray array]; NSMutableSet *seen = [NSMutableSet set];
-        NSUserDefaults *d = NSUserDefaults.standardUserDefaults; NSMutableDictionary *names = [([d dictionaryForKey:@"appNames"] ?: @{}) mutableCopy], *before = [names copy];      // the names of apps with tweaks, for the time before Inject
-        for (TargetApp *a in all) if (a.name.length && app_tweaks(a.bundle).count) names[a.bundle] = a.name;
-        if (![names isEqual:before]) [d setObject:names forKey:@"appNames"];
         for (TargetApp *a in all) { [seen addObject:a.bundle]; [app_tweaks(a.bundle).count ? with : others addObject:a]; }
-        for (NSDictionary *p in sources_installed()) { NSString *b = p[@"app"]; if (![b isKindOfClass:NSString.class] || [seen containsObject:b]) continue; [seen addObject:b];       // before Inject the list of apps is empty
-            TargetApp *a = [TargetApp new]; a.bundle = b; a.name = names[b] ?: b; [with addObject:a]; }
+        for (NSDictionary *p in sources_installed()) { NSString *b = p[@"app"]; if (![b isKindOfClass:NSString.class] || [seen containsObject:b]) continue; [seen addObject:b];
+            TargetApp *a = [TargetApp new]; a.bundle = b; a.name = b; [with addObject:a]; }
         dispatch_async(dispatch_get_main_queue(), ^{ self->_with = with; self->_others = others; [self.tableView reloadData]; }); });
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { return 2; }

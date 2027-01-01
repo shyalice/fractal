@@ -710,6 +710,12 @@ int rl_keepalive(void) {
         rl_log(@"[BRIDGE] keep-alive: no assertion - keep this app in the foreground"); return -1;
     }
 }
+void rl_stop_keepalive(void) {
+    g_assertion = nil;
+    g_guard = nil;
+    g_rl_keepalive = 0;
+    rl_log(@"[BRIDGE] keep-alive released");
+}
 static uint64_t c_retained(const char *fn, uint64_t a0, uint64_t a1) { uint8_t f[RL_FRAME] = {0}, r[RL_FRAME] = {0}; RL_X(f, 0) = a0; RL_X(f, 1) = a1; return rl_raw(pump_fn(fn), f, RL_FRAME, r, 1) ? 0 : RL_X(r, 0); }
 #ifndef RL_APP_ENGINE
 // An app's icon as SpringBoard has it, written as PNG (this app's own request gets the blank icon).
