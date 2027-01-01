@@ -182,6 +182,7 @@
 #define rl_screenshot_screen ae3_rl_screenshot_screen
 #define rl_sel ae3_rl_sel
 #define rl_sel_family ae3_rl_sel_family
+#define rl_setIvarObject ae3_rl_setIvarObject
 #define rl_slot ae3_rl_slot
 #define rl_start ae3_rl_start
 #define rl_string ae3_rl_string

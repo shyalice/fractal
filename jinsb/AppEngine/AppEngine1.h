@@ -182,6 +182,7 @@
 #define rl_screenshot_screen ae1_rl_screenshot_screen
 #define rl_sel ae1_rl_sel
 #define rl_sel_family ae1_rl_sel_family
+#define rl_setIvarObject ae1_rl_setIvarObject
 #define rl_slot ae1_rl_slot
 #define rl_start ae1_rl_start
 #define rl_string ae1_rl_string
