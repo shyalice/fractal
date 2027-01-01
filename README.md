@@ -50,6 +50,8 @@ In the Apps tab: choose the app and tap Inject. It lasts until the app is closed
 
 A source of your own: `source_template/`.
 
+The Sources tab includes the external `killed` repository by default. Its packages download when you install or update them.
+
 ## Keeping the tweaks running
 
 Tweaks from sources are scripts. Once started they live in SpringBoard itself, or in the app they are for, and need jinsb no more: they go on when it is closed, until a respring, a restart or the end of that app. The next Inject finds them there and carries on with them. "Stay without jinsb" (the gear on the Log tab, on at first) turns that off; a script this does not work for runs in jinsb, like the rest.
@@ -75,6 +77,15 @@ How it works is at the top of `jinsb/resident.js`, `jinsb/Resident.m` and of `ji
     TEAM=<team id> BID=<bundle id> ./build.sh
     tools/make_stay.py                                                      # before a build in Xcode: jinsb/stay.json (build.sh does it)
     tools/make_fat.sh build/Build/Products/Debug-iphoneos/jinsb.app out     # one app for every device
+
+To build and sign an IPA with `zsign`:
+
+    ./build.sh --sign /path/to/certificate.p12 /path/to/profile.mobileprovision
+
+The script prompts for the certificate password and writes `fractal-unsigned.ipa` and `fractal-signed.ipa` to `build-artifacts/`.
+The profile must cover the app's bundle identifier. To sign with an installed development profile and its matching keychain identity:
+
+    ./build.sh --sign-keychain /path/to/installed-profile.mobileprovision
 
 ## Licence
 

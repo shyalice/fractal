@@ -9,6 +9,8 @@
 
 NSString *const SourcesChanged = @"SourcesChanged";
 NSString *const kDefaultSourceURL = @"jinsb://default";
+static NSString *const kKilledSourceURL = @"https://jinsb.killed.wtf";
+static NSString *const kKilledSourceSeeded = @"killedSourceSeeded";
 static const NSUInteger kMaxIndex = 64 * 1024 * 1024, kMaxPackage = 2 * 1024 * 1024;
 
 static NSString *folder(NSString *name) {
@@ -61,11 +63,24 @@ static void load(void) {
         NSMutableDictionary *own = [@{ @"url": kDefaultSourceURL, @"name": @"jinsb", @"packages": @[] } mutableCopy];
         apply_index(own, json([NSData dataWithContentsOfFile:[NSBundle.mainBundle pathForResource:@"default_source" ofType:@"json"] ?: @""], NULL));
         [gSources addObject:own];
-        for (NSString *url in [NSUserDefaults.standardUserDefaults arrayForKey:@"sources"]) {
+        NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+        NSURL *killedIndex = index_url(kKilledSourceURL);
+        BOOL hasKilled = NO;
+        for (NSString *url in [defaults arrayForKey:@"sources"]) {
             if (![url isKindOfClass:NSString.class]) continue;
-            NSMutableDictionary *s = [@{ @"url": url, @"name": url, @"packages": @[] } mutableCopy];
+            BOOL isKilled = [index_url(url) isEqual:killedIndex];
+            hasKilled |= isKilled;
+            NSMutableDictionary *s = [@{ @"url": url, @"name": isKilled ? @"killed" : url, @"packages": @[] } mutableCopy];
             apply_index(s, json([NSData dataWithContentsOfFile:cache_path(url)], NULL));        // what the last fetch gave
             [gSources addObject:s];
+        }
+        // Seed the editable source list once so a user can remove the source later.
+        if (![defaults boolForKey:kKilledSourceSeeded]) {
+            if (!hasKilled) {
+                [gSources addObject:[@{ @"url": kKilledSourceURL, @"name": @"killed", @"packages": @[] } mutableCopy]];
+                save_list();
+            }
+            [defaults setBool:YES forKey:kKilledSourceSeeded];
         }
     });
 }
