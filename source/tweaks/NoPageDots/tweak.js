@@ -5,7 +5,9 @@ function apply(hide) {
     if (dots.isHidden() !== hide) dots.setHidden_(hide);
   }
 }
-let on = true;
+let on = true, maintenance = null;
+function startMaintenance() { if (!maintenance) maintenance = every(5, () => apply(on)); }
+function stopMaintenance() { if (maintenance) { maintenance(); maintenance = null; } }
 apply(on);
-onSwitch(state => { on = state; apply(on); });
-every(5, () => apply(on));
+onSwitch(state => { on = state; if (state) startMaintenance(); else stopMaintenance(); apply(on); });
+startMaintenance();
