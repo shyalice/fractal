@@ -1,14 +1,17 @@
 {
   "id": "com.jinsb.carrieroverride",
   "name": "Carrier Override",
-  "version": "1.0.2",
+  "version": "1.0.1",
   "bundled": false,
   "author": "jinsb",
   "section": "Status Bar",
-  "description": "Change the primary and secondary SIM names live without replacing the cellular signal state.",
+  "description": "Change the primary and secondary SIM names live, or persist the names through StatusBarOverrides.archive when the app API is available.",
   "prefs": [
+    { "key": "mode", "title": "Apply mode", "kind": "choice", "default": "Live", "options": ["Live", "Persistent"] },
     { "key": "primary", "title": "Primary SIM name", "kind": "text", "default": "" },
     { "key": "secondary", "title": "Secondary SIM name", "kind": "text", "default": "" },
-    { "kind": "note", "title": "Live mode changes the running cellular entry without touching the signal bars or clock. Leave a SIM field empty to keep its stock name." }
+    { "key": "apply", "title": "Apply persistent names", "kind": "action", "action": "carrier.override.apply" },
+    { "key": "rollback", "title": "Rollback persistent names", "kind": "action", "action": "carrier.override.reset" },
+    { "kind": "note", "title": "Live mode changes the running cellular entry without touching the clock. Persistent mode uses the system archive and needs a respring. Leave a SIM field empty to keep its stock name." }
   ]
 }
