@@ -141,7 +141,15 @@
 }
 
 - (void)setIcon:(UIImage *)icon forBundleIdentifier:(NSString *)bundleIdentifier {
-    if (!icon || !bundleIdentifier.length) return;
+    if (self.closing || !icon || !bundleIdentifier.length) return;
+
+    // The catalog can arrive before the opening animation finishes. Retain its icons until it is shown.
+    for (FractalApp *app in self.pendingCatalog.apps) {
+        if ([app.bundleIdentifier isEqualToString:bundleIdentifier]) {
+            app.icon = icon;
+            break;
+        }
+    }
     for (NSUInteger index = 0; index < self.catalog.apps.count; index++) {
         FractalApp *app = self.catalog.apps[index];
         if (![app.bundleIdentifier isEqualToString:bundleIdentifier]) continue;
