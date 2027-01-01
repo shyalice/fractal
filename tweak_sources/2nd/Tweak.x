@@ -36,28 +36,53 @@ static void loadSettings(void) {
 static void loadSettings(void) {}
 #endif
 
-static NSAttributedString *buildTimeString(void) {
+static NSAttributedString *buildTimeStringAtDate(NSDate *now) {
+    static NSDateFormatter *formatter1, *formatter2;
+    static NSString *formatterHour, *formatterDate;
+    static NSLocale *formatterLocale;
+    static NSTimeZone *formatterTimeZone;
+    static NSDictionary *attributes1, *attributes2;
+    static CGFloat attributesSize1, attributesSize2, attributesWeight;
+    static NSAttributedString *newline;
+    NSLocale *locale = [NSLocale currentLocale];
+    NSTimeZone *timeZone = [NSTimeZone defaultTimeZone];
+    if (!formatter1 || ![locale isEqual:formatterLocale] || ![timeZone isEqual:formatterTimeZone]) {
+        formatterLocale = locale;
+        formatterTimeZone = timeZone;
+        formatter1 = [[NSDateFormatter alloc] init];
+        formatter2 = [[NSDateFormatter alloc] init];
+        formatter1.locale = locale;
+        formatter2.locale = locale;
+        formatter1.timeZone = timeZone;
+        formatter2.timeZone = timeZone;
+        formatterHour = nil;
+        formatterDate = nil;
+    }
+    if (![formatterHour isEqualToString:hour]) { formatter1.dateFormat = hour; formatterHour = [hour copy]; }
+    if (![formatterDate isEqualToString:date]) { formatter2.dateFormat = date; formatterDate = [date copy]; }
+    if (!attributes1 || attributesSize1 != fontSize1 || attributesWeight != timeWeight) {
+        attributes1 = @{NSFontAttributeName: [UIFont systemFontOfSize:fontSize1 weight:timeWeight]};
+        attributesSize1 = fontSize1;
+        attributesWeight = timeWeight;
+    }
+    if (!attributes2 || attributesSize2 != fontSize2) {
+        attributes2 = @{NSFontAttributeName: [UIFont systemFontOfSize:fontSize2 weight:UIFontWeightRegular]};
+        attributesSize2 = fontSize2;
+    }
+    if (!newline) newline = [[NSAttributedString alloc] initWithString:@"\n"];
     NSMutableAttributedString *finalString = [[NSMutableAttributedString alloc] init];
-    loadSettings();
-
-    NSDateFormatter *formatter1 = [[NSDateFormatter alloc] init];
-    [formatter1 setDateFormat:hour];
-    UIFont *font1 = [UIFont systemFontOfSize:fontSize1 weight:timeWeight];
-    [finalString appendAttributedString:[[NSAttributedString alloc] initWithString:[formatter1 stringFromDate:[NSDate date]] attributes:@{NSFontAttributeName: font1}]];
-
-    [finalString appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n"]];
-
-    NSDateFormatter *formatter2 = [[NSDateFormatter alloc] init];
-    [formatter2 setDateFormat:date];
-    [formatter2 setLocale:[NSLocale autoupdatingCurrentLocale]];
-    UIFont *font2 = [UIFont systemFontOfSize:fontSize2 weight:UIFontWeightRegular];
-    [finalString appendAttributedString:[[NSAttributedString alloc] initWithString:[formatter2 stringFromDate:[NSDate date]] attributes:@{NSFontAttributeName: font2}]];
-
+    [finalString appendAttributedString:[[NSAttributedString alloc] initWithString:[formatter1 stringFromDate:now] attributes:attributes1]];
+    [finalString appendAttributedString:newline];
+    [finalString appendAttributedString:[[NSAttributedString alloc] initWithString:[formatter2 stringFromDate:now] attributes:attributes2]];
     return finalString;
 }
 
-static void refreshTrackedViews(void) {
-    NSAttributedString *str = buildTimeString();
+static NSAttributedString *buildTimeString(void) {
+    loadSettings();
+    return buildTimeStringAtDate([NSDate date]);
+}
+
+static void refreshTrackedViews(NSAttributedString *str) {
     for (STUIStatusBarStringView *view in [trackedTimeViews allObjects]) {     // a copy: a hook can add a clock meanwhile
         if (view.window || view.superview) {
             view.numberOfLines = 2;                       // keep 2-line layout so the date isn't clipped
@@ -70,14 +95,16 @@ static void refreshTrackedViews(void) {
 // Ticks every second but only rebuilds/relayouts when the minute string actually changes.
 static void tickRefresh(void) {
     loadSettings();
-    NSTimeInterval timestamp = [NSDate date].timeIntervalSince1970;
+    NSDate *now = [NSDate date];
+    NSTimeInterval timestamp = now.timeIntervalSince1970;
     long long bucket = (long long)floor(timestamp / (secondsShown ? 1.0 : 60.0));
     if (lastPlain && bucket == lastBucket) return;
     lastBucket = bucket;
-    NSString *nowPlain = buildTimeString().string;
+    NSAttributedString *str = buildTimeStringAtDate(now);
+    NSString *nowPlain = str.string;
     if (lastPlain && [nowPlain isEqualToString:lastPlain]) return;
     lastPlain = nowPlain;
-    refreshTrackedViews();
+    refreshTrackedViews(str);
 }
 
 // GCD dispatch-source timer on the main queue: fires in ALL run-loop modes. An NSTimer in the
