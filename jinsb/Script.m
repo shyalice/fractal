@@ -477,6 +477,7 @@ void script_set_active(NSString *identifier, BOOL active) {
     }
     else if (active) script_start(identifier);
 }
+BOOL script_is_loaded(NSString *identifier) { once(); if (rl_resident_has(identifier)) return YES; @synchronized (gTweaks) { return gTweaks[identifier] != nil; } }
 BOOL script_is_running(NSString *identifier) { once(); if (rl_resident_has(identifier)) return rl_resident_is_active(identifier); @synchronized (gTweaks) { return gTweaks[identifier].active; } }
 
 NSString *script_eval(NSString *code) {

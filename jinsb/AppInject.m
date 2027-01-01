@@ -141,6 +141,7 @@ void tweak_script_set_active(NSString *identifier, BOOL on) {
     NSString *app = app_of(sources_installed_package(identifier)); if (!app) { script_set_active(identifier, on); return; }
     engine *e = engine_of(app); if (e) e->set_active(identifier, on);
 }
+BOOL tweak_script_is_loaded(NSString *identifier) { return app_of(sources_installed_package(identifier)) ? tweak_script_is_running(identifier) : script_is_loaded(identifier); }
 BOOL tweak_script_is_running(NSString *identifier) {
     NSString *app = app_of(sources_installed_package(identifier)); if (!app) return script_is_running(identifier);
     engine *e = engine_of(app); return e && e->is_running(identifier);
