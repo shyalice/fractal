@@ -43,7 +43,6 @@
 @interface FractalAppsViewController () <UITableViewDataSource, UITableViewDelegate>
 @property (nonatomic) FractalPalette palette;
 @property (nonatomic) FractalAppCatalog *catalog;
-@property (nonatomic) NSDictionary<NSString *, NSNumber *> *rowByBundleIdentifier;
 @property (nonatomic, copy) void (^onInject)(FractalApp *, NSArray<NSString *> *, void (^done)(BOOL success, NSString *message));
 @property (nonatomic) UIControl *dimming;
 @property (nonatomic) FractalCardPanel *panel;
@@ -80,7 +79,7 @@
     self = [super initWithNibName:nil bundle:nil];
     if (self) {
         _palette = palette;
-        [self replaceCatalog:catalog];
+        _catalog = catalog;
         _onInject = [onInject copy];
         self.modalPresentationStyle = UIModalPresentationOverFullScreen;
         self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
@@ -141,29 +140,19 @@
                                            green:((hex >> 8) & 255) / 255.0 blue:(hex & 255) / 255.0 alpha:1];
 }
 
-- (void)replaceCatalog:(FractalAppCatalog *)catalog {
-    NSMutableDictionary<NSString *, NSNumber *> *rows = [NSMutableDictionary dictionaryWithCapacity:catalog.apps.count];
-    [catalog.apps enumerateObjectsUsingBlock:^(FractalApp *app, NSUInteger index, BOOL *stop) {
-        NSString *identifier = app.bundleIdentifier;
-        if (identifier.length && !rows[identifier]) {
-            rows[identifier] = @(index);
-        }
-    }];
-    self.catalog = catalog;
-    self.rowByBundleIdentifier = rows;
-}
-
-- (void)setIcon:(UIImage *)icon forApp:(FractalApp *)app {
-    if (self.closing || !icon || !app.bundleIdentifier.length) return;
-    app.icon = icon;
-    NSNumber *row = self.rowByBundleIdentifier[app.bundleIdentifier];
-    if (row && self.catalog.apps[row.unsignedIntegerValue] == app) {
-        NSIndexPath *path = [NSIndexPath indexPathForRow:row.integerValue inSection:0];
+- (void)setIcon:(UIImage *)icon forBundleIdentifier:(NSString *)bundleIdentifier {
+    if (!icon || !bundleIdentifier.length) return;
+    for (NSUInteger index = 0; index < self.catalog.apps.count; index++) {
+        FractalApp *app = self.catalog.apps[index];
+        if (![app.bundleIdentifier isEqualToString:bundleIdentifier]) continue;
+        app.icon = icon;
+        NSIndexPath *path = [NSIndexPath indexPathForRow:(NSInteger)index inSection:0];
         FractalAppCell *cell = (FractalAppCell *)[self.appsPage cellForRowAtIndexPath:path];
-        if (cell.appRow) [self configureIcon:cell.appRow.icon app:app size:38];
-    }
-    if (self.selectedApp == app && self.detailIcon) {
-        [self configureIcon:self.detailIcon app:app size:44];
+        if (cell.appRow) [self configureRow:cell.appRow atIndex:index];
+        if ([self.selectedApp.bundleIdentifier isEqualToString:bundleIdentifier] && self.detailIcon) {
+            [self configureIcon:self.detailIcon app:app size:44];
+        }
+        break;
     }
 }
 
@@ -276,7 +265,7 @@
     }
     if (self.closing) return;
     if (!self.isViewLoaded) {
-        [self replaceCatalog:catalog];
+        self.catalog = catalog;
         return;
     }
     if (self.transitioning) {
@@ -289,7 +278,7 @@
     BOOL revealList = animated && self.opened && self.activeCard == self.listCard &&
         !self.loadingView.hidden && hasApps && !UIAccessibilityIsReduceMotionEnabled();
     void (^update)(void) = ^{
-        [self replaceCatalog:catalog];
+        self.catalog = catalog;
         self.pageHeightConstraint.constant = hasApps ? 6 + 68 * catalog.apps.count : 150;
         self.appsPage.alpha = revealList ? 0 : 1;
         self.appsPage.hidden = !hasApps;
