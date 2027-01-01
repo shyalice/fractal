@@ -2,13 +2,10 @@
 // Persistent mode is handled by the app-side archive API and is independent
 // of this live path. No generic clock/status text view is touched.
 let primaryEntry = null, secondaryEntry = null;
-let phase = 0, stopAnimation = null, live = false;
+let live = false;
 
 function nameFor(base) {
-  if (!base) return null;
-  if (!pref("animate")) return base;
-  const chars = Array.from(base), at = phase % chars.length;
-  return at ? chars.slice(at).join("") + " " + chars.slice(0, at).join("") : base;
+  return base || null;
 }
 function textEntry(entry, base) {
   if (!entry || !base) return entry;
@@ -40,15 +37,10 @@ function repaint() {
 }
 function configure(enabled) {
   live = enabled === false ? false : (pref("mode") || "Live") === "Live";
-  if (stopAnimation) { stopAnimation(); stopAnimation = null; }
   if (!live) { primaryEntry = null; secondaryEntry = null; return; }
   if (primaryEntry) primaryEntry.base = pref("primary") || "";
   if (secondaryEntry) secondaryEntry.base = pref("secondary") || "";
-  if (live && pref("animate") && ((pref("primary") || "").length || (pref("secondary") || "").length)) {
-    const seconds = Math.max(0.4, Number(pref("interval")) || 1.2);
-    stopAnimation = every(seconds, () => { phase++; repaint(); });
-  }
-  if (live) repaint();
+  repaint();
 }
 
 // These getters are the live iOS 27 data path. Returning a copy preserves all

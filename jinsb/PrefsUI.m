@@ -81,9 +81,15 @@ static NSString *number_text(double v, double step) {       // as many decimals 
         [button sizeToFit]; CGRect f = button.frame; f.size.width = MIN(MAX(f.size.width, 60), 220); f.size.height = 36; button.frame = f;
         cell.accessoryView = button;
     } else if (kind == PrefAction) {
+        // Action rows have no preference value to display. Keep the title on
+        // the actual control; otherwise the cell's default textLabel makes a
+        // non-interactive-looking duplicate while the accessory may collapse
+        // to zero width.
+        cell.textLabel.text = nil;
         NSString *action = r[@"action"];
         UIButtonConfiguration *conf = [UIButtonConfiguration grayButtonConfiguration]; conf.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
         UIButton *button = [UIButton buttonWithConfiguration:conf primaryAction:nil]; button.configuration.title = T(r[@"title"]);
+        [button sizeToFit]; CGRect buttonFrame = button.frame; buttonFrame.size.width = MIN(MAX(buttonFrame.size.width, 120), 240); buttonFrame.size.height = 36; button.frame = buttonFrame;
         __weak UIButton *weakButton = button;
         [button addAction:[UIAction actionWithHandler:^(UIAction *a) {
             [me.view endEditing:YES];
