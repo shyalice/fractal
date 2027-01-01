@@ -102,7 +102,7 @@ static NSString *number_text(double v, double step) {       // as many decimals 
                     [alert addAction:[UIAlertAction actionWithTitle:T(@"OK") style:UIAlertActionStyleCancel handler:nil]]; [me presentViewController:alert animated:YES completion:nil];
                 });
             });
-        }] forControlEvents:UIControlEventPrimaryActionTriggered];
+        }] forControlEvents:UIControlEventTouchUpInside];
         cell.accessoryView = button;
     }
     return cell;

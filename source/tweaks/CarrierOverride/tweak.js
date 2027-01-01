@@ -1,5 +1,7 @@
-// Carrier Override: cheap live hooks, one optional timer, no polling.
-const primary = new Set(), secondary = new Set();
+// Carrier Override: live cellular-entry hooks, never generic status-bar text.
+// Persistent mode is handled by the app-side archive API and is independent
+// of this live path. No generic clock/status text view is touched.
+let primaryEntry = null, secondaryEntry = null;
 let phase = 0, stopAnimation = null, live = false;
 
 function nameFor(base) {
@@ -8,56 +10,67 @@ function nameFor(base) {
   const chars = Array.from(base), at = phase % chars.length;
   return at ? chars.slice(at).join("") + " " + chars.slice(0, at).join("") : base;
 }
-function setEntry(entry, base) {
-  if (!entry || !base) return;
+function textEntry(entry, base) {
+  if (!entry || !base) return entry;
   const shown = nameFor(base);
-  try { entry.setString_(shown); entry.setCrossfadeString_(shown); } catch (e) { }
+  // iOS 27's live cellular entry exposes stringValue/crossfadeString through
+  // KVC; it does not expose setString:/setCrossfadeString: setters.
+  try { entry.setValue_forKey_(shown, "stringValue"); } catch (e) { }
+  try { entry.setValue_forKey_(shown, "string"); } catch (e) { }
+  try { entry.setValue_forKey_(shown, "crossfadeString"); } catch (e) { }
+  return entry;
 }
-function refresh() {
+function replacement(entry, base, slot) {
+  if (!entry || !base) return entry;
+  let copy = entry;
+  try { const made = entry.copy(); if (made) copy = made; } catch (e) { }
+  if (slot === "primary") primaryEntry = { entry: copy, base };
+  else secondaryEntry = { entry: copy, base };
+  return textEntry(copy, base);
+}
+function repaint() {
   if (!live) return;
-  const p = pref("primary") || "", s = pref("secondary") || "";
-  for (const entry of primary) setEntry(entry, p);
-  for (const entry of secondary) setEntry(entry, s);
+  if (primaryEntry) textEntry(primaryEntry.entry, primaryEntry.base);
+  if (secondaryEntry) textEntry(secondaryEntry.entry, secondaryEntry.base);
+  // Ask only cellular item views to lay out; the clock and generic string
+  // views are deliberately excluded.
+  for (const view of views("_UIStatusBarCellularItem")) {
+    try { view.setNeedsLayout(); } catch (e) { }
+  }
 }
-function configure() {
-  // Keep the live path armed even in Persistent mode. That is the deliberate
-  // compatibility fallback on an older jinsb build where the action API is not
-  // present; after a successful archive write it also keeps the current screen
-  // responsive until the user resprings.
-  live = true;
+function configure(enabled) {
+  live = enabled === false ? false : (pref("mode") || "Live") === "Live";
   if (stopAnimation) { stopAnimation(); stopAnimation = null; }
+  if (!live) { primaryEntry = null; secondaryEntry = null; return; }
+  if (primaryEntry) primaryEntry.base = pref("primary") || "";
+  if (secondaryEntry) secondaryEntry.base = pref("secondary") || "";
   if (live && pref("animate") && ((pref("primary") || "").length || (pref("secondary") || "").length)) {
     const seconds = Math.max(0.4, Number(pref("interval")) || 1.2);
-    stopAnimation = every(seconds, () => { phase++; refresh(); });
+    stopAnimation = every(seconds, () => { phase++; repaint(); });
   }
-  refresh();
+  if (live) repaint();
 }
 
-// Capture the two slots once SpringBoard publishes its status data. There is
-// no timer in the normal/static case; subsequent stock updates are intercepted
-// by the two string setters below.
-hook("STStatusBarData", "setCellularEntry:", (self, orig, entry) => {
-  if (entry) primary.add(entry);
-  orig(entry); refresh();
+// These getters are the live iOS 27 data path. Returning a copy preserves all
+// live signal/type fields and changes only the carrier text for this render.
+hook("STStatusBarData", "cellularEntry", (self, orig) => {
+  const entry = orig();
+  return live ? replacement(entry, pref("primary") || "", "primary") : entry;
 });
-hook("STStatusBarData", "setSecondaryCellularEntry:", (self, orig, entry) => {
-  if (entry) secondary.add(entry);
-  orig(entry); refresh();
+hook("STStatusBarData", "secondaryCellularEntry", (self, orig) => {
+  const entry = orig();
+  return live ? replacement(entry, pref("secondary") || "", "secondary") : entry;
 });
-hook("STStatusBarDataCellularEntry", "setString:", (self, orig, value) => {
-  if (live) {
-    if (primary.has(self)) value = nameFor(pref("primary") || "") || value;
-    else if (secondary.has(self)) value = nameFor(pref("secondary") || "") || value;
-  }
-  orig(value);
+
+// Mutable data is what SpringBoard uses while assembling a new status snapshot.
+// Hook the correct owner class, not STStatusBarData (which is immutable).
+hook("STMutableStatusBarData", "setCellularEntry:", (self, orig, entry) => {
+  return orig(live ? replacement(entry, pref("primary") || "", "primary") : entry);
 });
-hook("STStatusBarDataCellularEntry", "setCrossfadeString:", (self, orig, value) => {
-  if (live) {
-    if (primary.has(self)) value = nameFor(pref("primary") || "") || value;
-    else if (secondary.has(self)) value = nameFor(pref("secondary") || "") || value;
-  }
-  orig(value);
+hook("STMutableStatusBarData", "setSecondaryCellularEntry:", (self, orig, entry) => {
+  return orig(live ? replacement(entry, pref("secondary") || "", "secondary") : entry);
 });
+
 configure();
-onPrefs(configure);
-onSwitch(configure);
+onPrefs(() => configure());
+onSwitch(on => configure(!!on));
