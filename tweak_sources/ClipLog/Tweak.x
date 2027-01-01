@@ -25,7 +25,34 @@ uint64_t rl_c(const char *function, int count, ...);       // a C function calle
 static NSMutableArray<NSDictionary *> *clRecent, *clKept;
 static NSString *clFolder(void) { static NSString *f; if (!f) f = [NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES).firstObject stringByAppendingPathComponent:@"ClipLog"]; return f; }
 static NSString *clPath(NSDictionary *e) { return [clFolder() stringByAppendingPathComponent:[e[@"file"] lastPathComponent]]; }
-static void clSave(void) { [@{ @"recents": clRecent, @"favorites": clKept } writeToFile:[clFolder() stringByAppendingPathComponent:@"history.plist"] atomically:YES]; }
+static dispatch_queue_t clHistoryQueue;
+static NSObject *clHistoryLock;
+static NSDictionary *clHistoryPending;
+static BOOL clHistoryWriting;
+static void clWriteHistory(void *context) {
+    for (;;) {
+        @autoreleasepool {
+            NSDictionary *job;
+            @synchronized (clHistoryLock) {
+                job = clHistoryPending; clHistoryPending = nil;
+                if (!job) { clHistoryWriting = NO; return; }
+            }
+            @try { [job[@"data"] writeToFile:job[@"path"] options:NSDataWritingAtomic error:nil]; } @catch (id e) { }
+        }
+    }
+}
+static void clSave(void) {
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:@{ @"recents": clRecent, @"favorites": clKept } format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+    if (!data) return;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ clHistoryLock = [NSObject new]; clHistoryQueue = dispatch_queue_create("cliplog.history", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0)); });
+    BOOL start;
+    @synchronized (clHistoryLock) {
+        clHistoryPending = @{ @"data": data, @"path": [clFolder() stringByAppendingPathComponent:@"history.plist"] };
+        start = !clHistoryWriting; clHistoryWriting = YES;
+    }
+    if (start) dispatch_async_f(clHistoryQueue, NULL, clWriteHistory);
+}
 static void clLoad(void) {
     mkdir(clFolder().fileSystemRepresentation, 0755);
     NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:[clFolder() stringByAppendingPathComponent:@"history.plist"]];
