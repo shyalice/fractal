@@ -9,6 +9,7 @@ day.setLocale_(cls("NSLocale").autoupdatingCurrentLocale());
 let theirs = "", style = null, shown = "", minute = -1, cached = null, cachedAt = -1;
 let secondsShown = false, dateShowsSeconds = false, timeAttributes, dayAttributes;
 let dateLine = null, dateUpdated = -1, previousDate = null;
+let stopRefresh = null;
 const size = (key, other) => { const n = Number(pref(key)); return n >= 4 ? n : other; };
 const line = (text, attributes) => cls("NSAttributedString").alloc().initWithString_attributes_(text, attributes);
 const newline = cls("NSAttributedString").alloc().initWithString_("\n");
@@ -55,6 +56,18 @@ function tick(always) {
   const text = build(), plain = text.string(); if (!always && plain === shown) return; shown = plain;
   for (const view of clocks.allObjects()) if (view.window()) view.setAttributedText_(text);
 }
+function scheduleRefresh() {
+  if (stopRefresh) stopRefresh();
+  if (secondsShown) {
+    stopRefresh = every(1, () => tick(false));
+    return;
+  }
+  const untilNextMinute = (60000 - Date.now() % 60000) / 1000;
+  stopRefresh = every(untilNextMinute, () => {
+    scheduleRefresh();
+    tick(false);
+  });
+}
 
 const must = (sel, fn) => { if (!hook(VIEW, sel, fn)) throw new Error("no " + sel); };
 // The style would give both lines the status bar's large font.
@@ -63,9 +76,10 @@ must("setText:", (self, orig, text) => { if (isClock(text)) { theirs = text; sho
 // The clock of the iPhone Duo is an attributed string. Our own two lines come through here too, and pass.
 must("setAttributedText:", (self, orig, text) => { const plain = text ? text.string() : null; if (isClock(plain)) { theirs = plain; show(self); } else orig(); });
 must("didMoveToWindow", (self, orig) => { orig(); if (self.window() && self.numberOfLines() === 2) self.setAttributedText_(build()); });
-function startClock() { configure(); adopt(); tick(true); every(1, () => tick(false)); }
-startClock(); onPrefs(() => { configure(); tick(true); });
+function startClock() { configure(); adopt(); tick(true); scheduleRefresh(); }
+startClock(); onPrefs(() => { configure(); tick(true); scheduleRefresh(); });
 onSwitch(on => {
   if (on) { startClock(); return; }
+  if (stopRefresh) { stopRefresh(); stopRefresh = null; }
   for (const view of clocks.allObjects()) { view.setNumberOfLines_(1); view.setText_(theirs); if (style) view.applyStyleAttributes_(style); } clocks.removeAllObjects();
 });
