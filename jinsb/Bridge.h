@@ -84,13 +84,16 @@ void rl_log(NSString *format, ...);
 int  rl_parked(void);                        // 1 when the calling thread is running hook code (calls go to the parked thread)
 int  rl_parked_call(uint64_t signed_fn, const void *frame, uint32_t framelen, void *ret);
 typedef void (*rl_generic_hook)(void *ctx, const char *types, int token, uint8_t *frame, uint8_t *ret);
-int  rl_hook_generic(Class cls, SEL sel, rl_generic_hook fn, void *ctx);      // Hook.m; -1 = not hooked
+int  rl_hook_generic(Class cls, SEL sel, rl_generic_hook fn, void *ctx, void *owner); // Hook.m; -1 = not hooked
+void rl_hook_set_entry_owner(int entry, void *owner);
 void rl_hook_orig(int token, uint8_t *frame, uint8_t *ret);                    // the original of such a hook, with the registers of `frame`
 int  rl_hook_filter(Class cls, SEL sel, int arg, const char *predicate_format);   // Hook.m: an array argument is filtered before the original runs, on any thread; token, -1 = not hooked
 void rl_filter_set(int token, int on);
 int  rl_hooks_available(void);               // 1: hooks, tweak classes and blocks can be used (set up on first use)
 void rl_hooks_install_pending(void);
-void rl_hooks_remove_all(void);              // SpringBoard back to stock: hooks out, tweak windows hidden
+BOOL rl_hooks_wait_quiet(void);
+BOOL rl_hooks_remove_all(void);              // SpringBoard back to stock: hooks out, tweak windows hidden
+void rl_hooks_remove_owner(void *owner);
 void *rl_hook_thread_main(void *unused);
 NSString *rl_hook_stats(void);               // "selector=calls ..." of all hooks
 // a method of a class in the target whose implementation is the local function `imp` (a tweak class's method, %new).
@@ -108,6 +111,9 @@ int  rl_block_unuse(uint64_t remote);        // 1 if remote is such a block (the
 id   rl_block_local(uint64_t remote);        // the local block behind an exported one, else nil
 id   rl_block_import(uint64_t remote_block, int owned);   // a local block that calls a block of the target
 void rl_deadman_message(uint64_t target, const char *selector, uint64_t arg);   // sent by SpringBoard itself when this app is gone
+uint64_t rl_deadman_message_owned(uint64_t target, const char *selector, uint64_t arg, void *owner);
+void rl_deadman_cancel(uint64_t handle, void *owner);
+void rl_deadman_remove_owner(void *owner);
 int  rl_gone_message(uint32_t pause_us, uint64_t target, const char *selector, uint64_t arg0, uint64_t arg1);   // the same, but never while this app still runs; 0 = planted
 void rl_gone_clear(void);                    // takes those messages back
 

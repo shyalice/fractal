@@ -1,5 +1,6 @@
 //  AppInject.m - see AppInject.h.
 #import "AppInject.h"
+#import <JavaScriptCore/JavaScriptCore.h>
 #include <signal.h>
 #import "Bridge.h"
 #import "KeepRunning.h"
@@ -15,6 +16,13 @@ extern void app_log(const char *line);
 @implementation TargetApp
 @end
 
+JSVirtualMachine *app_shared_jsvm(void) {
+    static JSVirtualMachine *vm;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ vm = [JSVirtualMachine new]; });
+    return vm;
+}
+
 // ---------------- the engines ----------------
 #define ENGINE(n) \
     extern void ae##n##_inject_set_target(NSString *, NSString *, NSString *, int); extern int ae##n##_inject_bootstrap(void), ae##n##_inject_app_channel(void), ae##n##_rl_start(void), ae##n##_g_rl_ready, ae##n##_g_inj_armed; \
@@ -23,7 +31,7 @@ ENGINE(1) ENGINE(2) ENGINE(3)
 typedef struct {
     void (*set_target)(NSString *, NSString *, NSString *, int); int (*bootstrap)(void), (*channel)(void), (*start)(void), *ready, *armed;
     void (*set_active)(NSString *, BOOL); BOOL (*is_running)(NSString *); NSString *(*eval)(NSString *), *(*stats)(void); int (*alive)(void);
-    __unsafe_unretained NSString *bundle; int used;
+    __strong NSString *bundle; int used;
 } engine;
 #define E(n) { ae##n##_inject_set_target, ae##n##_inject_bootstrap, ae##n##_inject_app_channel, ae##n##_rl_start, &ae##n##_g_rl_ready, &ae##n##_g_inj_armed, ae##n##_script_set_active, ae##n##_script_is_running, ae##n##_script_eval, ae##n##_rl_hook_stats, ae##n##_inj_target_alive, nil, 0 }
 static engine gE[] = { E(1), E(2), E(3) };
@@ -103,7 +111,7 @@ static NSString *enter(NSString *bundle) {
     }
     int e64 = keyboard ? 2 : is_arm64e([a.path stringByAppendingPathComponent:a.executable]);
     rl_log(@"[APPS] entering %@ (%@, pid %d, %s)", a.name, bundle, pid_of(bundle), e64 ? "arm64e" : "arm64");
-    e->used = 1; gNow = e; e->bundle = CFBridgingRelease(CFRetain((__bridge CFTypeRef)[bundle copy])); static NSMutableArray *kept; if (!kept) kept = [NSMutableArray array]; [kept addObject:e->bundle];
+    e->used = 1; gNow = e; e->bundle = [bundle copy];
     e->set_target(a.executable, bundle, a.container, e64); *e->armed = 0;
     // The app stands still while its threads are looked at: a thread that ends in that time leaves freed memory behind, and
     // reading that is a kernel panic (three of them on 31 Dec 2026, in apps that had just been started).

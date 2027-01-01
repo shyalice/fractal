@@ -11,6 +11,7 @@
 #import "Kernel.h"
 #import "Script.h"
 #import "KeepRunning.h"
+#import "Inject.h"
 #include <stdatomic.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -265,6 +266,7 @@ void kill_in_background(void (^done)(NSString *why)) {
 @property (nonatomic) BOOL homeVisible;
 @property (nonatomic) BOOL cardOpen;
 @property (nonatomic) BOOL stopped;
+@property (nonatomic) BOOL stopping;
 @property (nonatomic, copy) NSDictionary<NSString *, NSString *> *appliedTweakState;
 @property (nonatomic, copy) void (^completionAfterInject)(void);
 @end
@@ -274,6 +276,21 @@ void kill_in_background(void (^done)(NSString *why)) {
 + (instancetype)shared { static MainViewController *controller; static dispatch_once_t once; dispatch_once(&once, ^{ controller = [self new]; }); return controller; }
 - (void)injectThen:(void (^)(void))done { self.completionAfterInject = done; [self inject]; }
 - (BOOL)busy { return self.isInjectionBusy; }
+
+static void run_cleanup_in_background(dispatch_block_t work) {
+    UIApplication *app = UIApplication.sharedApplication;
+    __block UIBackgroundTaskIdentifier task = UIBackgroundTaskInvalid;
+    void (^end)(void) = ^{
+        if (task == UIBackgroundTaskInvalid) return;
+        [app endBackgroundTask:task];
+        task = UIBackgroundTaskInvalid;
+    };
+    task = [app beginBackgroundTaskWithExpirationHandler:end];
+    dispatch_async(rl_tweak_queue(), ^{
+        work();
+        dispatch_async(dispatch_get_main_queue(), end);
+    });
+}
 
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -363,15 +380,16 @@ void kill_in_background(void (^done)(NSString *why)) {
                                                name:UISceneDidActivateNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil
                                                       queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
-        if (g_rl_ready && self.isRunning && !self.stopped && !g_rl_keepalive && !g_inj_local) {
-            app_log("[HOOK] going to the background without keep-alive: hooks removed until the app is opened again");
-            dispatch_async(rl_tweak_queue(), ^{ rl_hooks_remove_all(); });
-        }
+        if (!g_rl_ready || !self.isRunning || self.stopping || self.stopped || g_rl_keepalive || g_inj_local) return;
+        run_cleanup_in_background(^{
+            app_log("[HOOK] going to the background without keep-alive: removing hooks");
+            if (inj_target_alive()) rl_hooks_remove_all();
+        });
     }];
     [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillEnterForegroundNotification object:nil
                                                       queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
-        if (g_rl_ready && self.isRunning && !self.stopped && !g_rl_keepalive && !g_inj_local) {
-            dispatch_async(rl_tweak_queue(), ^{ rl_hooks_install_pending(); });
+        if (g_rl_ready && self.isRunning && !self.stopping && !self.stopped && !g_rl_keepalive && !g_inj_local) {
+            dispatch_async(rl_tweak_queue(), ^{ if (inj_target_alive()) rl_hooks_install_pending(); });
         }
     }];
 
@@ -423,7 +441,9 @@ void kill_in_background(void (^done)(NSString *why)) {
 }
 
 - (void)updateLogActivity {
-    self.runView.active = self.isRunning && !self.sceneInactive && (self.homeVisible || self.cardOpen);
+    BOOL active = self.isRunning && !self.sceneInactive && (self.homeVisible || self.cardOpen);
+    if (active && !self.runView.active) [self appendCurrentLogLines];
+    self.runView.active = active;
 }
 
 - (UILabel *)label:(NSString *)text size:(CGFloat)size weight:(UIFontWeight)weight {
@@ -670,8 +690,7 @@ void kill_in_background(void (^done)(NSString *why)) {
 }
 
 - (void)logsDidChange:(NSNotification *)notification {
-    if (!self.isRunning && !self.viewIfLoaded.window) return;
-    dispatch_async(dispatch_get_main_queue(), ^{ [self appendCurrentLogLines]; });
+    if (self.runView.active) [self appendCurrentLogLines];
 }
 
 - (void)startInjection {
@@ -840,37 +859,45 @@ void kill_in_background(void (^done)(NSString *why)) {
 - (void)stopInjection {
     if (self.cardOpen || self.injectionBusy || !g_rl_ready) return;
     self.injectionBusy = YES;
+    self.stopping = YES;
     self.startButton.enabled = NO;
     keep_stopping();
-    [self clearSessionLogState];
-    app_log("[INJ] stopping: opening SpringBoard hook gate");
-    dispatch_async(rl_tweak_queue(), ^{
+    app_log("[INJ] stopping: restoring tweak state");
+    run_cleanup_in_background(^{
         script_set_runtime_stopped(YES);
-        app_log("[INJ] opening SpringBoard hook gate");
-        rl_hooks_remove_all();
-        BOOL hooksSafe = YES;
-        rl_stop_keepalive();
-        UIApplication.sharedApplication.idleTimerDisabled = NO;
-        app_log("[INJ] stop cleanup complete");
+        script_deactivate_all();
+        BOOL targetAlive = inj_target_alive();
+        BOOL stopped = !targetAlive;
+        if (targetAlive) {
+            app_log("[INJ] tweak state restored; removing hooks");
+            stopped = rl_hooks_remove_all();
+        }
+        if (stopped) rl_stop_keepalive();
+        if (!targetAlive) app_log("[INJ] SpringBoard already ended; stopped local timers");
+        else app_log(stopped ? "[INJ] stop cleanup complete" : "[INJ] stop incomplete: tap Stop to retry");
         dispatch_async(dispatch_get_main_queue(), ^{
             self.injectionBusy = NO;
+            self.stopping = NO;
             self.startButton.enabled = YES;
-            self.running = NO;
-            self.stopped = YES;
-            self.appliedTweakState = [self currentTweakState];
-            [self updateLogActions];
-            [self.runView setPreviewComplete:YES animated:YES];
+            if (stopped) {
+                self.running = NO;
+                self.stopped = YES;
+                self.appliedTweakState = [self currentTweakState];
+                UIApplication.sharedApplication.idleTimerDisabled = NO;
+                [self.runView setPreviewComplete:YES animated:YES];
+            }
+            [self appendCurrentLogLines];
             [self updateRefreshVisibility];
-            [self animateLayoutOver:0.34 completion:^{
-                if (hooksSafe) [self clearSessionLogState];
-            }];
+            [self animateLayoutOver:0.34];
         });
     });
 }
 
 - (void)updateRefreshVisibility {
-    BOOL dirty = self.isRunning && self.appliedTweakState && ![self.appliedTweakState isEqualToDictionary:[self currentTweakState]];
-    self.refreshItem.enabled = dirty && !self.isInjectionBusy;
+    // Refresh is an explicit runtime recovery/reload action, not only a dirty
+    // indicator. Source tweaks can change live, but a user may still need to
+    // rebuild the active hook/runtime state at any time.
+    self.refreshItem.enabled = self.isRunning && !self.isInjectionBusy && g_rl_ready;
     NSArray<UIBarButtonItem *> *items = self.isRunning ? @[self.settingsItem, self.refreshItem] : @[self.settingsItem];
     [self.settingsBar.topItem setRightBarButtonItems:items animated:!UIAccessibilityIsReduceMotionEnabled()];
     self.appsItem.enabled = self.isRunning && !self.isInjectionBusy && g_rl_ready;

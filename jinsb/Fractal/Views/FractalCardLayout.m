@@ -3,25 +3,60 @@
 static const CGFloat CardScrollGutter = 13;
 static const CGFloat CardScrollPadding = 3;
 
-static void SetPageClipMask(FractalCardPage *page) {
+static void InstallCenteredCard(UIView *card, UIView *root) {
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    [root addSubview:card];
+    UILayoutGuide *safe = root.safeAreaLayoutGuide;
+    NSLayoutConstraint *width = [card.widthAnchor constraintEqualToAnchor:safe.widthAnchor constant:-36];
+    width.priority = UILayoutPriorityRequired - 1;
+    [NSLayoutConstraint activateConstraints:@[
+        [card.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
+        [card.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor],
+        [card.widthAnchor constraintLessThanOrEqualToConstant:540],
+        [card.widthAnchor constraintLessThanOrEqualToAnchor:safe.widthAnchor constant:-36],
+        [card.heightAnchor constraintLessThanOrEqualToAnchor:safe.heightAnchor constant:-24],
+        width
+    ]];
+}
+
+static CAShapeLayer *PageClipLayer(FractalCardPage *page) {
     CAShapeLayer *mask = (CAShapeLayer *)page.layer.mask;
     if (![mask isKindOfClass:CAShapeLayer.class]) {
         mask = [CAShapeLayer layer];
         page.layer.mask = mask;
     }
     mask.frame = page.bounds;
-    mask.path = [UIBezierPath bezierPathWithRoundedRect:page.bounds cornerRadius:30].CGPath;
+    return mask;
+}
+
+static CGPathRef PageClipPath(FractalCardPage *page, CGRect rect, UIView *root) {
+    CGRect local = [page convertRect:rect fromView:root];
+    return CGPathCreateCopy([UIBezierPath bezierPathWithRoundedRect:local cornerRadius:30].CGPath);
 }
 
 static void SetPageClipRect(FractalCardPage *page, CGRect rect, UIView *root) {
-    CAShapeLayer *mask = (CAShapeLayer *)page.layer.mask;
-    if (![mask isKindOfClass:CAShapeLayer.class]) {
-        mask = [CAShapeLayer layer];
-        page.layer.mask = mask;
+    CAShapeLayer *mask = PageClipLayer(page);
+    CGPathRef path = PageClipPath(page, rect, root);
+    mask.path = path;
+    CGPathRelease(path);
+}
+
+static void AnimatePageClip(FractalCardPage *page, CGRect from, CGRect to,
+                            UIView *root, NSTimeInterval duration) {
+    CAShapeLayer *mask = PageClipLayer(page);
+    CGPathRef start = PageClipPath(page, from, root);
+    CGPathRef end = PageClipPath(page, to, root);
+    mask.path = end;
+    if (duration > 0) {
+        CABasicAnimation *animation = [CABasicAnimation animationWithKeyPath:@"path"];
+        animation.fromValue = (__bridge id)start;
+        animation.toValue = (__bridge id)end;
+        animation.duration = duration;
+        animation.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+        [mask addAnimation:animation forKey:@"fractal.card.clip"];
     }
-    mask.frame = page.bounds;
-    CGRect local = [page convertRect:rect fromView:root];
-    mask.path = [UIBezierPath bezierPathWithRoundedRect:local cornerRadius:30].CGPath;
+    CGPathRelease(start);
+    CGPathRelease(end);
 }
 
 @implementation FractalCardPanel
@@ -39,6 +74,10 @@ static void SetPageClipRect(FractalCardPage *page, CGRect rect, UIView *root) {
     return self;
 }
 
+- (void)installInView:(UIView *)root {
+    InstallCenteredCard(self, root);
+}
+
 @end
 
 @implementation FractalCardPage
@@ -49,6 +88,7 @@ static void SetPageClipRect(FractalCardPage *page, CGRect rect, UIView *root) {
     if (!self) return nil;
     self.translatesAutoresizingMaskIntoConstraints = NO;
     self.clipsToBounds = YES;
+    self.layer.cornerRadius = 30;
     _heading = [[UILabel alloc] init];
     _heading.text = title;
     _heading.textColor = UIColor.labelColor;
@@ -101,24 +141,8 @@ static void SetPageClipRect(FractalCardPage *page, CGRect rect, UIView *root) {
     return self;
 }
 
-- (void)layoutSubviews {
-    [super layoutSubviews];
-    SetPageClipMask(self);
-}
-
 - (void)installInView:(UIView *)root {
-    [root addSubview:self];
-    UILayoutGuide *safe = root.safeAreaLayoutGuide;
-    NSLayoutConstraint *width = [self.widthAnchor constraintEqualToAnchor:safe.widthAnchor constant:-36];
-    width.priority = UILayoutPriorityRequired - 1;
-    [NSLayoutConstraint activateConstraints:@[
-        [self.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
-        [self.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor],
-        [self.widthAnchor constraintLessThanOrEqualToConstant:540],
-        [self.widthAnchor constraintLessThanOrEqualToAnchor:safe.widthAnchor constant:-36],
-        [self.heightAnchor constraintLessThanOrEqualToAnchor:safe.heightAnchor constant:-24],
-        width
-    ]];
+    InstallCenteredCard(self, root);
 }
 
 @end
@@ -173,19 +197,15 @@ void FractalCardChangePage(UIView *root, FractalCardPanel *panel,
     [UIView animateWithDuration:duration delay:0
                         options:UIViewAnimationOptionCurveEaseInOut
                      animations:^{
-        [CATransaction begin];
-        [CATransaction setAnimationDuration:duration];
-        [CATransaction setAnimationTimingFunction:[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut]];
-        SetPageClipRect(outgoing, destination, root);
-        SetPageClipRect(incoming, destination, root);
-        [CATransaction commit];
+        AnimatePageClip(outgoing, current, destination, root, duration);
+        AnimatePageClip(incoming, current, destination, root, duration);
         panel.frame = destination;
         outgoing.alpha = 0;
         incoming.alpha = 1;
     } completion:^(BOOL finished) {
         outgoing.hidden = YES;
-        SetPageClipMask(outgoing);
-        SetPageClipMask(incoming);
+        outgoing.layer.mask = nil;
+        incoming.layer.mask = nil;
         incoming.userInteractionEnabled = YES;
         completion();
     }];

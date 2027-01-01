@@ -25,6 +25,7 @@
         self.actionLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
         self.actionLabel.adjustsFontForContentSizeCategory = YES;
         self.actionLabel.numberOfLines = 0;
+        [self.actionLabel setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
         self.actionLabel.isAccessibilityElement = NO;
 
         UIImageView *icon = [[UIImageView alloc] initWithImage:image];
@@ -71,16 +72,17 @@
 @property (nonatomic, copy) void (^onChange)(FractalPalette palette);
 @property (nonatomic) UIControl *dimming;
 @property (nonatomic) FractalCardPanel *panel;
-@property (nonatomic) UIVisualEffectView *glass;
 @property (nonatomic) FractalCardPage *settingsCard;
 @property (nonatomic) FractalCardPage *aboutCard;
 @property (nonatomic) FractalCardPage *activeCard;
+@property (nonatomic) NSLayoutConstraint *panelHeight;
 @property (nonatomic) UIScrollView *settingsPage;
 @property (nonatomic) UIScrollView *aboutPage;
-@property (nonatomic) BOOL showingAbout;
 @property (nonatomic) BOOL transitioning;
 @property (nonatomic) NSMutableArray<UIButton *> *paletteButtons;
 @property (nonatomic) NSMutableArray<UIImageView *> *paletteCheckmarks;
+@property (nonatomic) NSMutableArray<UISwitch *> *switches;
+@property (nonatomic, weak) UISwitch *restartToggle;
 @property (nonatomic) BOOL opened;
 @property (nonatomic) BOOL closing;
 @end
@@ -111,28 +113,34 @@
     [self.view addSubview:self.dimming];
 
     self.panel = [[FractalCardPanel alloc] initWithFrame:CGRectZero];
-    [self.view addSubview:self.panel];
-    self.glass = self.panel.glass;
+    self.panel.layer.cornerRadius = 30;
+    self.panel.layer.cornerCurve = kCACornerCurveContinuous;
+    self.panel.clipsToBounds = YES;
+    [self.panel installInView:self.view];
     self.settingsCard = [[FractalCardPage alloc] initWithTitle:@"Settings" target:self backAction:NULL closeAction:@selector(closeSettings)];
     self.aboutCard = [[FractalCardPage alloc] initWithTitle:@"About" target:self backAction:@selector(showSettingsPage) closeAction:@selector(closeSettings)];
-    [self.settingsCard installInView:self.view];
-    [self.aboutCard installInView:self.view];
+    [self installPage:self.settingsCard];
+    [self installPage:self.aboutCard];
     self.settingsCard.alpha = 0;
     self.settingsCard.userInteractionEnabled = NO;
     self.aboutCard.hidden = YES;
     self.aboutCard.userInteractionEnabled = NO;
     self.activeCard = self.settingsCard;
+    self.panelHeight = [self.panel.heightAnchor constraintEqualToAnchor:self.settingsCard.heightAnchor];
+    self.panelHeight.active = YES;
 
     self.paletteButtons = [NSMutableArray array];
     self.paletteCheckmarks = [NSMutableArray array];
+    self.switches = [NSMutableArray array];
     UIView *violet = [self paletteRow:@"Violet" color:[UIColor colorWithRed:0.72 green:0.55 blue:0.96 alpha:1]
                               palette:FractalPaletteViolet];
     UIView *indigo = [self paletteRow:@"Indigo" color:[UIColor colorWithRed:0.44 green:0.56 blue:0.97 alpha:1]
                               palette:FractalPaletteIndigo];
     UIView *plum = [self paletteRow:@"Plum" color:[UIColor colorWithRed:0.82 green:0.47 blue:0.73 alpha:1]
                             palette:FractalPalettePlum];
-    [self updatePaletteSelection];
-    UIView *divider = [self divider];
+    UIView *paletteDivider = [self divider];
+    UIView *actionsDivider = [self divider];
+    UIView *paletteHeader = [self sectionLabel:@"Color palette"];
     UIView *keepHeader = [self sectionLabel:@"Keep running"];
     UIView *keepRunning = [self keepRow:kKeepRunning title:@"Keep the tweaks running"];
     UIView *keepRestart = [self keepRow:kKeepAfterRestart title:@"Also after a restart"];
@@ -140,9 +148,16 @@
     UIView *stay = [self residentRow];
     UIButton *kill = [self killButton];
     UIStackView *settings = [[UIStackView alloc] initWithArrangedSubviews:@[
-        [self sectionLabel:@"Color palette"], violet, indigo, plum, divider, keepHeader, keepRunning, keepRestart, keepApps, stay, kill, [self aboutButton]
+        paletteHeader, violet, indigo, plum, paletteDivider,
+        keepHeader, keepRunning, keepRestart, keepApps, stay, actionsDivider,
+        kill, [self aboutButton]
     ]];
-    [settings setCustomSpacing:6 afterView:plum];
+    settings.spacing = 4;
+    [settings setCustomSpacing:8 afterView:plum];
+    [settings setCustomSpacing:12 afterView:paletteDivider];
+    [settings setCustomSpacing:8 afterView:stay];
+    [settings setCustomSpacing:8 afterView:actionsDivider];
+    [self updatePaletteSelection];
     UIStackView *about = [self aboutContents];
     self.settingsPage = FractalCardScrollPage(settings, self.settingsCard.body);
     self.aboutPage = FractalCardScrollPage(about, self.aboutCard.body);
@@ -150,10 +165,23 @@
     FractalCardPageFit(self.aboutCard.body, about).active = YES;
 }
 
+- (void)installPage:(FractalCardPage *)page {
+    // Both pages share one rounded viewport, including while its height animates.
+    page.layer.cornerRadius = 0;
+    [self.panel addSubview:page];
+    [NSLayoutConstraint activateConstraints:@[
+        [page.topAnchor constraintEqualToAnchor:self.panel.topAnchor],
+        [page.leadingAnchor constraintEqualToAnchor:self.panel.leadingAnchor],
+        [page.trailingAnchor constraintEqualToAnchor:self.panel.trailingAnchor],
+        [page.heightAnchor constraintLessThanOrEqualToAnchor:self.view.safeAreaLayoutGuide.heightAnchor constant:-24]
+    ]];
+}
+
 - (UIButton *)killButton {
     UIButton *button = [self rowButton:@"Kill all tweaks" symbol:@"power" color:UIColor.systemRedColor];
     button.accessibilityHint = @"Stops resident and local tweak runtimes, including tweaks left running after Fractal was closed.";
     __weak UIButton *weakButton = button;
+    __weak typeof(self) weakSelf = self;
     [button addAction:[UIAction actionWithHandler:^(__kindof UIAction *action) {
         weakButton.enabled = NO;
         kill_in_background(^(NSString *why) {
@@ -161,7 +189,7 @@
             if (why.length) {
                 UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Could not kill tweaks" message:why preferredStyle:UIAlertControllerStyleAlert];
                 [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
-                [self presentViewController:alert animated:YES completion:nil];
+                [weakSelf presentViewController:alert animated:YES completion:nil];
             }
         });
     }] forControlEvents:UIControlEventPrimaryActionTriggered];
@@ -169,73 +197,59 @@
 }
 
 - (UIView *)residentRow {
-    UIView *row = [[UIView alloc] init];
-    UILabel *title = [self label:@"Stay without Fractal" style:UIFontTextStyleBody color:UIColor.whiteColor];
-    UILabel *subtitle = [self label:@"Scripts can keep running after Fractal closes." style:UIFontTextStyleFootnote color:[UIColor.whiteColor colorWithAlphaComponent:0.62]];
-    subtitle.numberOfLines = 0;
-    UIStackView *texts = [[UIStackView alloc] initWithArrangedSubviews:@[title, subtitle]];
-    texts.axis = UILayoutConstraintAxisVertical;
-    texts.spacing = 2;
-    texts.translatesAutoresizingMaskIntoConstraints = NO;
     UISwitch *toggle = [UISwitch new];
     toggle.on = rl_resident_wanted();
-    toggle.accessibilityLabel = @"Stay without Fractal";
-    toggle.translatesAutoresizingMaskIntoConstraints = NO;
-    toggle.onTintColor = FractalPaletteAccentColor(self.palette);
-    [toggle setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-    [toggle setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-    [toggle.widthAnchor constraintEqualToConstant:51].active = YES;
-    [toggle.heightAnchor constraintEqualToConstant:31].active = YES;
     [toggle addAction:[UIAction actionWithHandler:^(__kindof UIAction *action) {
         BOOL on = ((UISwitch *)action.sender).on;
         [NSUserDefaults.standardUserDefaults setObject:@(on) forKey:kResident];
         CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication);
     }] forControlEvents:UIControlEventValueChanged];
-    [row addSubview:texts];
-    [row addSubview:toggle];
-    [NSLayoutConstraint activateConstraints:@[
-        [texts.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
-        [texts.topAnchor constraintEqualToAnchor:row.topAnchor constant:4],
-        [texts.bottomAnchor constraintEqualToAnchor:row.bottomAnchor constant:-4],
-        [texts.trailingAnchor constraintLessThanOrEqualToAnchor:toggle.leadingAnchor constant:-12],
-        [toggle.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
-        [toggle.centerYAnchor constraintEqualToAnchor:row.centerYAnchor]
-    ]];
-    return row;
+    return [self switchRowWithTitle:@"Stay without Fractal"
+                           subtitle:@"Scripts can keep running after Fractal closes." toggle:toggle];
 }
 
 - (UIView *)keepRow:(NSString *)option title:(NSString *)title {
-    UIView *row = [[UIView alloc] init];
-    UILabel *label = [self label:title style:UIFontTextStyleBody color:UIColor.whiteColor];
-    label.numberOfLines = 0;
-    label.translatesAutoresizingMaskIntoConstraints = NO;
     UISwitch *toggle = [UISwitch new];
     toggle.on = keep_is_on(option);
-    toggle.accessibilityLabel = title;
-    toggle.translatesAutoresizingMaskIntoConstraints = NO;
-    toggle.onTintColor = FractalPaletteAccentColor(self.palette);
-    [toggle setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-    [toggle setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-    [toggle.widthAnchor constraintEqualToConstant:51].active = YES;
-    [toggle.heightAnchor constraintEqualToConstant:31].active = YES;
-    if ([option isEqualToString:kKeepAfterRestart]) toggle.enabled = keep_is_on(kKeepRunning);
+    if ([option isEqualToString:kKeepAfterRestart]) {
+        self.restartToggle = toggle;
+        toggle.enabled = keep_is_on(kKeepRunning);
+    }
+    __weak typeof(self) weakSelf = self;
     [toggle addAction:[UIAction actionWithHandler:^(__kindof UIAction *action) {
-        keep_set(option, ((UISwitch *)action.sender).on);
+        UISwitch *sender = (UISwitch *)action.sender;
+        keep_set(option, sender.isOn);
         if ([option isEqualToString:kKeepRunning]) {
-            // The restart policy only has meaning while Keep Running is enabled.
-            // The row is rebuilt by the settings card on the next presentation.
+            weakSelf.restartToggle.enabled = sender.isOn;
         }
     }] forControlEvents:UIControlEventValueChanged];
-    [row addSubview:label];
-    [row addSubview:toggle];
-    [NSLayoutConstraint activateConstraints:@[
-        [label.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
-        [label.topAnchor constraintEqualToAnchor:row.topAnchor constant:4],
-        [label.bottomAnchor constraintEqualToAnchor:row.bottomAnchor constant:-4],
-        [label.trailingAnchor constraintLessThanOrEqualToAnchor:toggle.leadingAnchor constant:-12],
-        [toggle.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
-        [toggle.centerYAnchor constraintEqualToAnchor:row.centerYAnchor]
-    ]];
+    return [self switchRowWithTitle:title subtitle:nil toggle:toggle];
+}
+
+- (UIStackView *)switchRowWithTitle:(NSString *)title subtitle:(NSString *)subtitle toggle:(UISwitch *)toggle {
+    UILabel *label = [self label:title style:UIFontTextStyleBody color:UIColor.whiteColor];
+    UIView *text = label;
+    if (subtitle.length) {
+        UILabel *detail = [self label:subtitle style:UIFontTextStyleFootnote color:UIColor.secondaryLabelColor];
+        UIStackView *labels = [[UIStackView alloc] initWithArrangedSubviews:@[label, detail]];
+        labels.axis = UILayoutConstraintAxisVertical;
+        labels.spacing = 3;
+        text = labels;
+        toggle.accessibilityHint = subtitle;
+    }
+
+    toggle.accessibilityLabel = title;
+    [toggle setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [toggle setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [toggle setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
+    [self.switches addObject:toggle];
+
+    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[text, toggle]];
+    row.alignment = UIStackViewAlignmentCenter;
+    row.spacing = 12;
+    row.directionalLayoutMargins = NSDirectionalEdgeInsetsMake(9, 0, 9, 3);
+    row.layoutMarginsRelativeArrangement = YES;
+    [row.heightAnchor constraintGreaterThanOrEqualToConstant:48].active = YES;
     return row;
 }
 
@@ -323,7 +337,7 @@
 - (UIButton *)rowButton:(NSString *)title symbol:(NSString *)symbol color:(UIColor *)color {
     UIButton *button = [[FractalSettingsTextButton alloc] initWithTitle:title image:[self rowImage:symbol color:color]
                                                                  color:UIColor.whiteColor leading:YES imageFirst:YES];
-    [button.heightAnchor constraintGreaterThanOrEqualToConstant:38].active = YES;
+    [button.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
     return button;
 }
 
@@ -342,29 +356,42 @@
 }
 
 - (void)showAboutPage {
-    [self showAbout:YES];
+    [self showPage:self.aboutCard];
 }
 
 - (void)showSettingsPage {
-    [self showAbout:NO];
+    [self showPage:self.settingsCard];
 }
 
 - (void)finishContentTransition {
     self.activeCard.alpha = 1;
     self.activeCard.userInteractionEnabled = YES;
     self.transitioning = NO;
+    UIScrollView *scroll = self.activeCard == self.settingsCard ? self.settingsPage : self.aboutPage;
+    if (scroll.contentSize.height > CGRectGetHeight(scroll.bounds)) [scroll flashScrollIndicators];
     UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, self.activeCard.heading);
 }
 
-- (void)showAbout:(BOOL)showing {
-    if (!self.opened || self.transitioning || self.closing || showing == self.showingAbout) return;
+- (void)showPage:(FractalCardPage *)destination {
+    if (!self.opened || self.transitioning || self.closing || destination == self.activeCard) return;
     self.transitioning = YES;
-    self.showingAbout = showing;
-    FractalCardPage *destination = showing ? self.aboutCard : self.settingsCard;
-    FractalCardChangePage(self.view, self.panel, self.activeCard, destination, ^{
+    FractalCardPage *outgoing = self.activeCard;
+    outgoing.userInteractionEnabled = NO;
+    destination.alpha = 0;
+    destination.hidden = NO;
+    [self.view layoutIfNeeded];
+    self.panelHeight.active = NO;
+    self.panelHeight = [self.panel.heightAnchor constraintEqualToAnchor:destination.heightAnchor];
+    self.panelHeight.active = YES;
+    [UIView animateWithDuration:UIAccessibilityIsReduceMotionEnabled() ? 0 : 0.30 animations:^{
+        [self.view layoutIfNeeded];
+        outgoing.alpha = 0;
+        destination.alpha = 1;
+    } completion:^(BOOL finished) {
+        outgoing.hidden = YES;
         self.activeCard = destination;
         [self finishContentTransition];
-    });
+    }];
 }
 
 - (UILabel *)label:(NSString *)text style:(UIFontTextStyle)style color:(UIColor *)color {
@@ -374,6 +401,7 @@
     label.font = [UIFont preferredFontForTextStyle:style];
     label.adjustsFontForContentSizeCategory = YES;
     label.numberOfLines = 0;
+    [label setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
     return label;
 }
 
@@ -411,12 +439,14 @@
 }
 
 - (void)updatePaletteSelection {
+    UIColor *accent = FractalPaletteAccentColor(self.palette);
     [self.paletteButtons enumerateObjectsUsingBlock:^(UIButton *button, NSUInteger index, BOOL *stop) {
         BOOL selected = button.tag == self.palette;
         self.paletteCheckmarks[index].hidden = !selected;
-        self.paletteCheckmarks[index].tintColor = FractalPaletteAccentColor(self.palette);
+        self.paletteCheckmarks[index].tintColor = accent;
         button.accessibilityTraits = UIAccessibilityTraitButton | (selected ? UIAccessibilityTraitSelected : 0);
     }];
+    for (UISwitch *toggle in self.switches) toggle.onTintColor = accent;
 }
 
 - (void)tapPalette:(UIButton *)sender {
@@ -429,7 +459,7 @@
     [self updatePaletteSelection];
     self.onChange(palette);
     [UIView animateWithDuration:UIAccessibilityIsReduceMotionEnabled() ? 0 : 0.30 animations:^{
-        self.glass.effect = [self paletteGlass];
+        self.panel.glass.effect = [self paletteGlass];
     }];
 }
 
@@ -445,11 +475,6 @@
     return UIAccessibilityIsReduceMotionEnabled() ? CGAffineTransformIdentity : CGAffineTransformMakeScale(scale, scale);
 }
 
-- (void)viewDidLayoutSubviews {
-    [super viewDidLayoutSubviews];
-    if (!self.transitioning) self.panel.frame = self.activeCard.frame;
-}
-
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     if (self.opened || self.closing) {
@@ -457,28 +482,23 @@
     }
     self.opened = YES;
     self.transitioning = YES;
+    [self.view layoutIfNeeded];
     self.panel.transform = [self transitionScale:0.76];
-    self.activeCard.transform = self.panel.transform;
     [UIView animateWithDuration:UIAccessibilityIsReduceMotionEnabled() ? 0 : 0.48
                           delay:0 usingSpringWithDamping:0.90 initialSpringVelocity:0.65
                         options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
                      animations:^{
-        self.glass.effect = [self paletteGlass];
+        self.panel.glass.effect = [self paletteGlass];
         self.panel.transform = CGAffineTransformIdentity;
-        self.activeCard.transform = CGAffineTransformIdentity;
         self.dimming.backgroundColor = [UIColor.blackColor colorWithAlphaComponent:0.19];
         self.activeCard.alpha = 1;
     } completion:^(BOOL finished) {
-        if (!self.closing) {
-            self.activeCard.alpha = 1;
-            self.activeCard.userInteractionEnabled = YES;
-            [self finishContentTransition];
-        }
+        [self finishContentTransition];
     }];
 }
 
 - (BOOL)accessibilityPerformEscape {
-    if (self.showingAbout) {
+    if (self.activeCard == self.aboutCard) {
         [self showSettingsPage];
     } else {
         [self closeSettings];
@@ -496,9 +516,8 @@
                         options:UIViewAnimationOptionCurveEaseInOut | UIViewAnimationOptionBeginFromCurrentState
                      animations:^{
         self.activeCard.alpha = 0;
-        self.glass.effect = nil;
+        self.panel.glass.effect = nil;
         self.panel.transform = [self transitionScale:0.82];
-        self.activeCard.transform = self.panel.transform;
         self.dimming.backgroundColor = UIColor.clearColor;
     } completion:^(BOOL finished) {
         [self dismissViewControllerAnimated:NO completion:self.onClose];
