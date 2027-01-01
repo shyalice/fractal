@@ -117,13 +117,11 @@ void app_log(const char *line) {
             [gLog deleteCharactersInRange:NSMakeRange(0, end)];
             gLogStart += end;
         }
+        dispatch_async(gLogIO, ^{
+            persist_log_line(s);
+            NSLog(@"[jinsb] %@", s);
+        });
     }
-
-
-    dispatch_async(gLogIO, ^{
-        persist_log_line(s);
-        NSLog(@"[jinsb] %@", s);
-    });
     if (!atomic_exchange(&gLogNotificationQueued, 1)) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
             atomic_store(&gLogNotificationQueued, 0);
@@ -158,14 +156,18 @@ static BOOL has_log_lines(void) {
 
 static void reset_persisted_log(void) {
     ensure_log_loaded();
-    dispatch_sync(gLogIO, ^{
-        if (gLogFile) { fclose(gLogFile); gLogFile = NULL; }
-        NSString *path = [Docs() stringByAppendingPathComponent:@"jinsb_log.txt"];
-        NSString *oldPath = [Docs() stringByAppendingPathComponent:@"jinsb_log_old.txt"];
-        [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
-        [[NSFileManager defaultManager] removeItemAtPath:oldPath error:nil];
-    });
-    @synchronized (gLog) { gLogStart += gLog.length + 1; [gLog setString:@""]; }
+    @synchronized (gLog) {
+        gLogStart += gLog.length + 1;
+        [gLog setString:@""];
+        dispatch_async(gLogIO, ^{
+            if (gLogFile) { fclose(gLogFile); gLogFile = NULL; }
+            NSString *path = [Docs() stringByAppendingPathComponent:@"jinsb_log.txt"];
+            NSString *oldPath = [Docs() stringByAppendingPathComponent:@"jinsb_log_old.txt"];
+            [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+            [[NSFileManager defaultManager] removeItemAtPath:oldPath error:nil];
+            gLogFlushPending = NO;
+        });
+    }
 }
 
 NSString *clean_old_models(void) {
