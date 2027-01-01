@@ -846,6 +846,13 @@ BOOL script_reload_all(void) {
 
 BOOL script_kill_all(BOOL detach) {
     gRuntimeStopped = YES;
+    // Do not mutate native tweak state while a hook callback is still executing.
+    // The old order let a long-lived callback overlap ClipLog/MilkyWay teardown,
+    // which could leave SpringBoard using a cancelled timer or a removed view.
+    if (g_rl_ready && inj_target_alive() && !rl_hooks_wait_quiet()) {
+        rl_log(@"[JS] stop deferred: hook thread did not reach a safe point");
+        return NO;
+    }
     script_deactivate_all();
     if (!g_rl_ready || !inj_target_alive()) return YES;
 

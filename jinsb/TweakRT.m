@@ -104,17 +104,24 @@ static BOOL native_set_active(NSString *name, BOOL on) {
     if (!handler) return NO;
     if (on != [gNativePaused containsObject:name]) return YES;
     void *owner = (__bridge void *)[gCompiled member:name];
-    if (on) rl_hooks_set_owner_active(owner, YES);
+    // Stop routing new callbacks to a native tweak before its teardown handler
+    // touches UIKit or cancels its timers. Resume only after the handler has
+    // completed, so a partially resumed tweak cannot receive a callback early.
+    if (!on) rl_hooks_set_owner_active(owner, NO);
     @try {
         if (handler(on)) {
-            if (on) [gNativePaused removeObject:name]; else {
-                [gNativePaused addObject:name]; rl_hooks_set_owner_active(owner, NO);
-            }
+            if (on) {
+                [gNativePaused removeObject:name];
+                rl_hooks_set_owner_active(owner, YES);
+            } else [gNativePaused addObject:name];
             return YES;
         }
     } @catch (id e) { rl_log(@"[TWEAK] %@ lifecycle: %@", name, e); }
-    // A partially activated tweak must still receive the following Stop.
-    if (on) { [gNativePaused removeObject:name]; rl_hooks_set_owner_active(owner, NO); }
+    // Keep a failed transition paused. This is fail-closed for teardown and
+    // lets a later Start retry the resume handler instead of silently
+    // treating a partially resumed tweak as active.
+    [gNativePaused addObject:name];
+    rl_hooks_set_owner_active(owner, NO);
     rl_log(@"[TWEAK] %@ could not %@", name, on ? @"resume" : @"stop");
     return NO;
 }
