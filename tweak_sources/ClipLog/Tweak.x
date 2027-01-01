@@ -297,9 +297,10 @@ static BOOL clSwipeIsUp(NSUInteger i, long o) {
 }
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldReceiveTouch:(UITouch *)touch {
     @try {
-        NSUInteger i = [clSwipes indexOfObjectIdenticalTo:(UISwipeGestureRecognizer *)g]; if (i == NSNotFound || clSwipeMode == 3) return YES;
+        NSUInteger i = [clSwipes indexOfObjectIdenticalTo:(UISwipeGestureRecognizer *)g]; if (i == NSNotFound) return YES;
+        long o = clOrientation(); if (!clSwipeIsUp(i, o)) return NO;
         UIScreen *screen = clSwipeScreen(i); UIView *v = g.view; CGPoint point = [touch locationInView:v];
-        if (clSwipeMode != 0) return clEdgePoint(screen, v, point, clOrientation());
+        if (clSwipeMode != 0) return clEdgePoint(screen, v, point, o);
         CGPoint p = [v convertPoint:point toCoordinateSpace:screen.fixedCoordinateSpace];
         id keyboard = [[[UIApplication sharedApplication] systemUIScenesCoordinator] inputUISceneController];
         return [keyboard pointInScreenFixedCoordinateSpace:p isInsideKeyboardContentOnDisplay:[screen displayIdentity]];
