@@ -7,7 +7,7 @@
 void script_adopt(void);
 // Starts every installed script tweak that is switched on. Called once the bridge is ready (after the compiled
 // tweaks' constructors).
-void script_start_all(void);
+BOOL script_start_all(void);
 // Starts one tweak now (after an install or when its switch goes on). NO = the bridge is not ready, or it failed.
 BOOL script_start(NSString *identifier);
 // A tweak that is off keeps its hooks, but they only pass the call on; its timers stop.
@@ -15,6 +15,7 @@ void script_set_active(NSString *identifier, BOOL active);
 BOOL script_is_running(NSString *identifier);
 BOOL script_is_loaded(NSString *identifier);          // started in this run, on or off: its code stays until jinsb is closed
 void script_set_runtime_stopped(BOOL stopped);
+void script_deactivate_all(void);
 BOOL script_reload_all(void);
 void script_kill_all(void);
 // Runs a line of JavaScript in a scratch tweak named "console" (dev command "js") and returns the result as text.

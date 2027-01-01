@@ -2,6 +2,7 @@
 
 @interface FractalCardPanel : UIView
 @property (nonatomic, readonly) UIVisualEffectView *glass;
+- (void)installInView:(UIView *)root;
 @end
 
 @interface FractalCardPage : UIView

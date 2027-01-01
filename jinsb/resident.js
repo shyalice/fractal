@@ -343,7 +343,13 @@ function router() {
   // is running for this very object, the next one up ([super ...]). (A method that calls itself on self while a superclass is
   // hooked too looks the same from here.)
   function find(p, sel, chain, thread) {
-    const running = busy.filter(e => !bytes[e.c + cDONE] && !failed(e) && u64[(e.c + cSELF) >> 3] === p && u64[(e.c + cSEL) >> 3] === sel && u64[(e.c + cTHREAD) >> 3] === thread).flatMap(e => [...e.passed, e.rec]);
+    const running = [];
+    for (let i = busy.length; i--;) {
+      const e = busy[i];
+      if (!bytes[e.c + cDONE] && !failed(e) && u64[(e.c + cSELF) >> 3] === p && u64[(e.c + cSEL) >> 3] === sel && u64[(e.c + cTHREAD) >> 3] === thread) {
+        running.push(...e.passed, e.rec);
+      }
+    }
     for (const c of chain) { const r = forwarding.get(c + ':' + sel); if (r && r.live && !running.includes(r)) return r; } const last = running.pop(); return last && last.imp !== FWD ? last : null;
   }
   const aliased = sel => { const n = /^rl_orig_\d+_(.+)$/.exec(nameOf(sel)); return n ? SEL(n[1]) : 0n; };       // a compiled tweak of jinsb hooked the method later: it calls what was there under a name of its own (Hook.m)
@@ -364,6 +370,7 @@ function router() {
       if (!olds.has(c)) { const old = code(c, FORWARD); olds.set(c, old === forwardIMP ? 0n : old); C('class_replaceMethod', c, SEL(FORWARD), forwardIMP, intern('v24@0:8@16')); } return FWD + ' forward ' + before(superclasses(c));
     },
     set(id, imp, script, filters, parent, live) { const r = records.get(id); r.live = live === 1; r.imp = imp; r.filters = filters; r.script = script; r.parent = parent; return 'ok'; },
+    drop(id) { const r = records.get(id); if (!r) return 'missing'; for (const [key, value] of forwarding) if (value === r) forwarding.delete(key); records.delete(id); return 'dropped'; },
     log: () => ['log', ...lines.splice(0)].join('\n'), state: () => JSON.stringify({ entries: made, free: entries.length, busy: busy.length, dead: dead.length, slots, freeSlots: free.length, spared, records: records.size }),
   };
   for (let i = 0; i < 6; i++) entries.push(makeEntry()); if (entries.length < 6) throw new Error('no entries'); G.__jinsb = api; return 'ready';
@@ -489,6 +496,12 @@ function timer(tweak, seconds, fn, repeats) {
   t.handle = classHandle(CLASS('NSTimer')).timerWithTimeInterval_repeats_block_(d, !!repeats, new Pointer(t.block.p)); if (repeats) t.handle.setTolerance_(d / 10);
   tweak.timers.add(t); classHandle(CLASS('NSRunLoop')).mainRunLoop().addTimer_forMode_(t.handle, 'kCFRunLoopCommonModes'); return () => t.stop();
 }
+function springboardTimer(tweak, seconds, fn) {
+  const t = { stop() { if (!tweak.timers.delete(t)) return; t.handle.invalidate(); BLOCKS.delete(t.block); } }, d = Math.max(Number(seconds) || 0, 0.02);
+  t.block = block(() => { if (!tweak.active) return undefined; attempt(tweak, 'springboardEvery', fn); return undefined; }, '@');
+  t.handle = classHandle(CLASS('NSTimer')).timerWithTimeInterval_repeats_block_(d, true, new Pointer(t.block.p));
+  t.handle.setTolerance_(d / 10); tweak.timers.add(t); classHandle(CLASS('NSRunLoop')).mainRunLoop().addTimer_forMode_(t.handle, 'kCFRunLoopCommonModes'); return () => t.stop();
+}
 // A class of a tweak's own, for what iOS wants to ask an object: its methods are hooks over one that returns 0. A class cannot be
 // taken back, so it is made once; without the tweak its methods return 0.
 function ownClass(tweak, name, above, methods) {
@@ -502,17 +515,40 @@ function posted(tweak, name, fn) {               // told of a Darwin notificatio
     const b = block(() => { if (tweak.active && tweaks.get(tweak.id) === tweak) attempt(tweak, 'onPost', fn); return undefined; }, ''), bad = C('notify_register_dispatch', intern(name), A(s), F('_dispatch_main_q'), b.p) & 0xffffffffn;
     if (bad) { BLOCKS.delete(b); throw new Error('onPost: ' + name + ': ' + bad); } token = BigInt(view.getUint32(s, true));
   } finally { give(s); }
-  const t = { stop() { if (tweak.timers.delete(t) && token) C('notify_cancel', token); } }; tweak.timers.add(t); return () => t.stop();       // (a first argument of 0 is not possible, and not needed: see the block)
+  const t = { stop() { if (!tweak.timers.delete(t)) return; if (token) C('notify_cancel', token); BLOCKS.delete(b); } }; tweak.timers.add(t); return () => t.stop();       // (a first argument of 0 is not possible, and not needed: see the block)
 }
 function functionsFor(tweak) {
   const id = tweak.id; return {
     cls: name => { const c = CLASS(String(name)); return c ? classHandle(c) : null; },
+    isHomeForeground: () => {
+      const ask = (object, names) => {
+        if (!object) return null;
+        for (const name of names) { try { if (object.respondsToSelector_(name)) return object[name](); } catch (e) {} }
+        return null;
+      };
+      const bundle = object => { try { const value = object && object.bundleIdentifier(); return value ? String(value) : ''; } catch (e) { return ''; } };
+      for (const name of ['SBApplicationController', 'SBMainWorkspace', 'SBWorkspace']) {
+        try {
+          const type = CLASS(name), instance = type && ask(classHandle(type), ['sharedInstance', 'sharedWorkspace']);
+          const application = ask(instance, ['frontmostApplication', 'activeApplication', '_frontmostApplication']);
+          const identifier = bundle(application);
+          if (identifier && identifier !== 'com.apple.springboard') return false;
+        } catch (e) {}
+      }
+      try {
+        const type = CLASS('SBIconController'), instance = type && ask(classHandle(type), ['sharedInstance']);
+        for (const name of ['isShowingHomeScreen', 'isShowingHomescreen', '_isShowingHomeScreen']) {
+          try { if (instance && instance.respondsToSelector_(name)) return !!instance[name](); } catch (e) {}
+        }
+      } catch (e) {}
+      return false;
+    },
     hook: (c, sel, fn) => { const f = lookUp(String(c), String(sel)); if (!f || typeof fn !== 'function') { say(id, 'hook: ' + c + ' ' + sel + (f ? ': no function' : ' does not exist')); return false; } install(tweak, f, { fn }); return true; },
     always: (c, sel, v) => always(tweak, String(c), String(sel), !!v),
     filter: (c, sel, n, format) => { const f = lookUp(String(c), String(sel)), one = { arg: Number(n), on: true }; if (!f) { say(id, 'filter: ' + c + ' ' + sel + ' does not exist'); return () => {}; }
       if (!Number.isInteger(one.arg) || one.arg < 0 || (types(text(C('method_getTypeEncoding', f.method)))[one.arg + 3] || '')[0] !== '@') { say(id, 'filter: ' + f.title + ' has no object as argument ' + n); return () => {}; }
       try { const k = keep(String(format)); one.test = mo(CLASS('NSPredicate'), 'predicateWithFormat:', k.p); C('objc_retain', one.test.p); } catch (e) { say(id, 'filter: ' + e); return () => {}; } install(tweak, f, one); return on => { if (one.on === !!on) return; one.on = !!on; if (tweaks.get(id) === tweak) inform(one.rec); }; },
-    views: name => views(String(name)), after: (s, fn) => { timer(tweak, Number(s), fn, false); }, every: (s, fn) => timer(tweak, Number(s), fn, true),
+    views: name => views(String(name)), after: (s, fn) => timer(tweak, Number(s), fn, false), every: (s, fn) => timer(tweak, Number(s), fn, true), springboardEvery: (s, fn) => springboardTimer(tweak, s, fn),
     pref: key => { const v = tweak.prefs[key]; return v === undefined ? null : v; }, onPrefs: fn => { tweak.onPrefs.push(fn); }, onSwitch: fn => { tweak.onSwitch.push(fn); },
     whenGone: () => {},                          // (nothing goes away: this engine ends with the target)
     traffic, post: name => { C('notify_post', intern(String(name))); },
@@ -536,11 +572,27 @@ function start(id, prefs, source) {              // both texts as they are
   try { within(tweak, () => new Function('__scope', 'with (__scope) {' + source + '\n}\n//# sourceURL=jinsb://' + id + '/tweak.js')(scopeFor(functionsFor(tweak)))); return 'started'; } catch (e) { say(id, 'start: ' + e); stop(id); return 'failed: ' + e; }       // (nothing of it stays: another engine takes it)
 }
 const touched = t => [...hooks.values()].filter(r => r.layers.some(l => l.tweak === t) || r.fixed.some(x => x.tweak === t));
+function dropEmptyRecord(rec) {
+  if (rec.layers.length || rec.fixed.length || [...hooks.values()].some(other => other !== rec && other.parent === rec)) return;
+  const key = rec.c + ':' + rec.sel;
+  if (rec.script) { BLOCKS.delete(rec.script); rec.script = null; }
+  rec.code = 0n; rec.over = 0n; rec.own = false;
+  try { ask('drop', rec.id); } catch (e) { say('engine', 'record drop: ' + e); }
+  hooks.delete(key);
+}
 function setPrefs(id, prefs) { const t = tweaks.get(id); if (!t || JSON.stringify(t.prefs) === prefs) return; t.prefs = JSON.parse(prefs); if (t.active) for (const fn of t.onPrefs) attempt(t, 'onPrefs', fn); }
-function setActive(id, on) { const t = tweaks.get(id); if (!t || t.active === !!on) return; t.active = !!on; touched(t).forEach(refresh); for (const fn of t.onSwitch) attempt(t, 'onSwitch', fn, t.active); }
+function setActive(id, on) {
+  const t = tweaks.get(id); if (!t || t.active === !!on) return;
+  t.active = !!on; touched(t).forEach(refresh);
+  for (const fn of t.onSwitch) attempt(t, 'onSwitch', fn, t.active);
+  if (!t.active) { for (const timer of [...t.timers]) timer.stop(); t.timers.clear(); }
+}
 function stop(id) {                              // nothing of the tweak is left, but what its script does not undo in onSwitch
   const t = tweaks.get(id); if (!t) return; setActive(id, false); for (const x of [...t.timers]) x.stop();
-  for (const r of touched(t)) { r.layers = r.layers.filter(l => l.tweak !== t); r.fixed = r.fixed.filter(x => x.tweak !== t); } tweaks.delete(id);
+  const affected = touched(t);
+  for (const r of affected) { r.layers = r.layers.filter(l => l.tweak !== t); r.fixed = r.fixed.filter(x => x.tweak !== t); refresh(r); }
+  for (const r of affected) dropEmptyRecord(r);
+  tweaks.delete(id);
 }
 function stopOthers(ids) { const stay = JSON.parse(ids), gone = [...tweaks.keys()].filter(id => !stay.includes(id)); gone.forEach(stop); return gone.join(', '); }
 let line = null;                                 // evaluate(): a line of JavaScript as a tweak would run it

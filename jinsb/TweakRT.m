@@ -29,7 +29,7 @@ static void swizzle_file_readers(void);
 static char g_tweak_key;
 dispatch_queue_t rl_tweak_queue(void) {
     static dispatch_queue_t q; static dispatch_once_t once;
-    dispatch_once(&once, ^{ q = dispatch_queue_create("rl.tweak", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0)); dispatch_queue_set_specific(q, &g_tweak_key, &g_tweak_key, NULL); });
+    dispatch_once(&once, ^{ q = dispatch_queue_create("rl.tweak", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0)); dispatch_queue_set_specific(q, &g_tweak_key, &g_tweak_key, NULL); });
     return q;
 }
 id rl_object_for_pointer(const void *remote) { return remote ? rl_import((uint64_t)remote, 1, 0) : nil; }
@@ -131,6 +131,11 @@ dispatch_block_t jinsb_resting(dispatch_source_t source, dispatch_block_t block)
     display_watch(); NSNumber *k = @((uint64_t)(__bridge const void *)source); __weak dispatch_source_t weak = source;
     dispatch_block_t late = ^{ dispatch_source_t s = weak; if (s && !dispatch_source_testcancel(s)) block(); };
     return ^{ if (g_display_off) { @synchronized (g_resting) { g_resting[k] = late; } if (g_display_off) return; @synchronized (g_resting) { [g_resting removeObjectForKey:k]; } } block(); };
+}
+void jinsb_resting_cancel(dispatch_source_t source) {
+    if (!source || !g_resting) return;
+    NSNumber *k = @((uint64_t)(__bridge const void *)source);
+    @synchronized (g_resting) { [g_resting removeObjectForKey:k]; }
 }
 void jinsb_timer_handler(dispatch_source_t source, dispatch_block_t block) { dispatch_source_set_event_handler(source, block ? jinsb_resting(source, block) : nil); }
 #endif

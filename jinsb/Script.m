@@ -31,10 +31,10 @@ extern id rl_object_for_pointer(const void *remote);       // TweakRT.m
 #include <net/if.h>
 #include <ifaddrs.h>
 #include <notify.h>
+#include <stdatomic.h>
 
 Class rl_object_getClass(id obj);                       // TweakRT.m
 Method rl_class_getInstanceMethod(Class cls, SEL sel);
-void rl_when_app_gone(id target, SEL selector, NSUInteger argument);
 
 // An object handed to JavaScript. JavaScriptCore asks an object what it is (isKindOfClass: ...) before it wraps it;
 // for a proxy every such question would be a call into SpringBoard. The box is an ordinary local object.
@@ -50,13 +50,30 @@ void rl_when_app_gone(id target, SEL selector, NSUInteger argument);
 @property (nonatomic) BOOL active;
 @property (nonatomic, strong) NSMutableArray *fixed;     // methods answered by a constant (always())
 @property (nonatomic, strong) NSMutableArray *keep;      // hook records
+@property (nonatomic, strong) NSMutableArray *sourceTimers;
+@property (nonatomic, strong) NSMutableArray *springboardTimers;
 @property (nonatomic, strong) NSMutableArray<JSValue *> *switches;      // onSwitch handlers
+@property (nonatomic) BOOL teardownPending;
+@property (nonatomic, copy) NSString *sourceVersion;
+@property (nonatomic, copy) NSString *sourceScript;
 @end
 @implementation ScriptTweak
 @end
 
-static JSVirtualMachine *gVM; static NSMutableDictionary<NSString *, ScriptTweak *> *gTweaks; static BOOL gRuntimeStopped;
-static void once(void) { static dispatch_once_t t; dispatch_once(&t, ^{ gVM = [JSVirtualMachine new]; gTweaks = [NSMutableDictionary dictionary]; }); }
+#ifdef RL_APP_ENGINE
+extern JSVirtualMachine *app_shared_jsvm(void);
+#endif
+
+static JSVirtualMachine *gVM;
+static NSMutableDictionary<NSString *, ScriptTweak *> *gTweaks;
+static atomic_bool gRuntimeStopped;
+static void once(void) { static dispatch_once_t t; dispatch_once(&t, ^{
+#ifdef RL_APP_ENGINE
+    gVM = app_shared_jsvm();
+#else
+    gVM = [JSVirtualMachine new];
+#endif
+    gTweaks = [NSMutableDictionary dictionary]; }); }
 static void fail(JSContext *c, NSString *format, ...) NS_FORMAT_FUNCTION(2, 3);
 static void fail(JSContext *c, NSString *format, ...) {
     va_list ap; va_start(ap, format); NSString *m = [[NSString alloc] initWithFormat:format arguments:ap]; va_end(ap);
@@ -194,10 +211,9 @@ static NSString *pick(id obj, NSMutableString *work, NSArray<NSNumber *> *inner,
     return nil;
 }
 static NSString *selector_for(id obj, NSString *name, NSUInteger n) {
-    if ([name containsString:@":"] || ![name containsString:@"_"]) return name;
-    if (!n) return name;
-    if (![name hasSuffix:@"_"]) return name;
+    if (!n || ![name hasSuffix:@"_"] || [name containsString:@":"]) return name;
     NSMutableString *work = [name mutableCopy]; [work replaceCharactersInRange:NSMakeRange(work.length - 1, 1) withString:@":"];
+    if (n == 1) return work;
     NSMutableArray *inner = [NSMutableArray array]; NSUInteger lead = 0; while (lead < name.length && [name characterAtIndex:lead] == '_') lead++;
     for (NSUInteger i = lead; i + 1 < name.length; i++) if ([name characterAtIndex:i] == '_') [inner addObject:@(i)];
     if (inner.count < n - 1) return work;
@@ -211,12 +227,16 @@ static JSValue *js_send(JSContext *c, JSValue *target, NSString *name, JSValue *
     if (!sig) { fail(c, @"no method %@", name); return nil; }
     NSUInteger n = sig.numberOfArguments - 2;
     if (given != n) { fail(c, @"%@ takes %lu argument(s), %lu given", name, (unsigned long)n, (unsigned long)given); return nil; }
-    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig]; inv.selector = sel; NSMutableArray *keep = [NSMutableArray array];
+    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+    inv.selector = sel;
+    __attribute__((objc_precise_lifetime)) NSMutableArray *keep = n ? [NSMutableArray array] : nil;
     for (NSUInteger i = 0; i < n; i++) {
         const char *t = [sig getArgumentTypeAtIndex:i + 2]; NSUInteger size = 0; NSGetSizeAndAlignment(t, &size, NULL);
-        NSMutableData *b = [NSMutableData dataWithLength:MAX(size, 16)];
-        if (!from_js(args[i], t, b.mutableBytes, keep)) { fail(c, @"%@: argument %lu (type %s) cannot be given from a script", name, (unsigned long)i + 1, t); return nil; }
-        [inv setArgument:b.mutableBytes atIndex:i + 2];
+        _Alignas(16) uint8_t bytes[64] = {0};
+        NSMutableData *large = size > sizeof bytes ? [NSMutableData dataWithLength:size] : nil;
+        void *value = large ? large.mutableBytes : bytes;
+        if (!from_js(args[i], t, value, keep)) { fail(c, @"%@: argument %lu (type %s) cannot be given from a script", name, (unsigned long)i + 1, t); return nil; }
+        [inv setArgument:value atIndex:i + 2];
     }
     int family = rl_sel_family(name.UTF8String);
     if (family == 2) CFRetain((__bridge CFTypeRef)obj);                 // init consumes its receiver
@@ -236,8 +256,12 @@ static JSValue *js_send(JSContext *c, JSValue *target, NSString *name, JSValue *
     if (raised) { fail(c, @"%@: %@", name, raised); return nil; }
     if (rl_refused) { fail(c, @"%@: %s", name, rl_refused); rl_refused = NULL; return nil; }
     const char *rt = skip_qualifiers(sig.methodReturnType); if (*rt == 'v') return [JSValue valueWithUndefinedInContext:c];
-    NSMutableData *r = [NSMutableData dataWithLength:MAX(sig.methodReturnLength, 16)]; [inv getReturnValue:r.mutableBytes];
-    return to_js(rt, r.bytes, c, *rt == '@' ? family : 0);
+    _Alignas(16) uint8_t bytes[64] = {0};
+    NSUInteger size = sig.methodReturnLength;
+    NSMutableData *large = size > sizeof bytes ? [NSMutableData dataWithLength:size] : nil;
+    void *value = large ? large.mutableBytes : bytes;
+    [inv getReturnValue:value];
+    return to_js(rt, value, c, *rt == '@' ? family : 0);
 }
 
 // ---------------- hooks ----------------
@@ -245,6 +269,9 @@ static JSValue *js_send(JSContext *c, JSValue *target, NSString *name, JSValue *
 @property (nonatomic, weak) ScriptTweak *tweak;
 @property (nonatomic, strong) JSValue *fn;
 @property (nonatomic, copy) NSString *name;
+@property (nonatomic, strong) NSMethodSignature *signature;
+@property (nonatomic) const rl_layout *layout;
+@property (nonatomic) int family;
 @end
 @implementation ScriptHook
 @end
@@ -268,10 +295,11 @@ static void ret_value(const rl_layout *L, const uint8_t *ret, const void *stret,
     else if (L->ret.kind == RL_INDIRECT && stret) memcpy(out, stret, L->ret.size);
 }
 static void js_hook(void *vctx, const char *types, int token, uint8_t *frame, uint8_t *ret) {
-    ScriptHook *hk = (__bridge ScriptHook *)vctx; ScriptTweak *tw = hk.tweak; const rl_layout *L = rl_layout_for(types);
-    NSMethodSignature *sig = [NSMethodSignature signatureWithObjCTypes:types];
-    if (!tw.active || !L || !L->ok || (int)sig.numberOfArguments != L->nargs) { rl_hook_orig(token, frame, ret); return; }
-    JSContext *c = tw.context; int family = rl_sel_family(hk.name.UTF8String);
+    ScriptHook *hk = (__bridge ScriptHook *)vctx; ScriptTweak *tw = hk.tweak;
+    if (!tw || gRuntimeStopped || !tw.active) { rl_hook_orig(token, frame, ret); return; }
+    const rl_layout *L = hk.layout; NSMethodSignature *sig = hk.signature;
+    if (!L || !L->ok || !sig || (int)sig.numberOfArguments != L->nargs) { rl_hook_orig(token, frame, ret); return; }
+    JSContext *c = tw.context; int family = hk.family;
     NSMutableArray *args = [NSMutableArray array]; NSMutableArray *keep = [NSMutableArray array];
     [args addObject:obj_to_js((__bridge id)(void *)RL_X(frame, 0), c)];
     __block BOOL called = NO; NSMutableData *lastData = [NSMutableData dataWithLength:RL_FRAME]; uint8_t *last = lastData.mutableBytes; NSMutableData *lastStret = L->ret.kind == RL_INDIRECT ? [NSMutableData dataWithLength:L->ret.size] : nil;
@@ -329,20 +357,80 @@ static NSString *const kPrelude = @""
 "function always(c, sel, v) { return __always(String(c), String(sel), v ? 1 : 0); }"
 "function filter(c, sel, n, format) { return __filter(String(c), String(sel), Number(n), String(format)); }"
 "function views(name) { return __views(String(name)); }"
-"function after(seconds, fn) { __after(seconds, fn, false); }"
+"function isHomeForeground() {"
+"  function ask(object, names) {"
+"    if (!object) return null;"
+"    for (const name of names) {"
+"      try { if (object.respondsToSelector_(name)) return object[name](); } catch (e) {}"
+"    }"
+"    return null;"
+"  }"
+"  function bundle(object) { try { const value = object && object.bundleIdentifier(); return value ? String(value) : ''; } catch (e) { return ''; } }"
+"  for (const name of ['SBApplicationController', 'SBMainWorkspace', 'SBWorkspace']) {"
+"    try {"
+"      const type = cls(name), instance = type && ask(type, ['sharedInstance', 'sharedWorkspace']);"
+"      const application = ask(instance, ['frontmostApplication', 'activeApplication', '_frontmostApplication']);"
+"      const identifier = bundle(application);"
+"      if (identifier && identifier !== 'com.apple.springboard') return false;"
+"    } catch (e) {}"
+"  }"
+"  try {"
+"    const type = cls('SBIconController'), instance = type && ask(type, ['sharedInstance']);"
+"    for (const name of ['isShowingHomeScreen', 'isShowingHomescreen', '_isShowingHomeScreen']) {"
+"      try { if (instance && instance.respondsToSelector_(name)) return !!instance[name](); } catch (e) {}"
+"    }"
+"  } catch (e) {}"
+"  return false;"
+"}"
+"function after(seconds, fn) { return __after(seconds, fn, false); }"
 "function every(seconds, fn) { return __after(seconds, fn, true); }"
+"function springboardEvery(seconds, fn) { return __springboardEvery(seconds, fn); }"
 "function pref(key) { return __pref(String(key)); }"
 "function onPrefs(fn) { __onPrefs(fn); }"
 "function setPref(key, value) { __setPref(String(key), value); }"
 "function onSwitch(fn) { __onSwitch(fn); }"
 "function traffic() { return __traffic(); }"
 "function post(name) { __post(String(name)); }"
-"function whenGone(obj, sel, arg) { __gone(obj, String(sel), arg || 0); }"
+"function whenGone(obj, sel, arg) { return __gone(obj, String(sel), arg || 0); }"
+"function cancelGone(handle) { if (typeof handle === 'function') handle(); }"
 "function log(...a) { __log(a.map(x => typeof x === 'string' ? x : (x && x.__h ? String(x) : JSON.stringify(x))).join(' ')); }";
 
 static void run_guarded(ScriptTweak *tw, NSString *what, void (^block)(void)) {
     @autoreleasepool { @try { block(); } @catch (id e) { rl_log(@"[JS %@] %@: %@", tw.identifier, what, e); }
         if (tw.context.exception) { rl_log(@"[JS %@] %@: %@", tw.identifier, what, tw.context.exception); tw.context.exception = nil; } }
+}
+
+static void cancel_source_timer(dispatch_source_t timer) {
+#ifndef RL_APP_ENGINE
+    extern void jinsb_resting_cancel(dispatch_source_t source);
+    jinsb_resting_cancel(timer);
+#endif
+    dispatch_source_cancel(timer);
+}
+
+static void cancel_tweak_timers(ScriptTweak *tw, BOOL targetAlive) {
+    for (dispatch_source_t timer in tw.sourceTimers) cancel_source_timer(timer);
+    [tw.sourceTimers removeAllObjects];
+    if (targetAlive) for (NSTimer *timer in [tw.springboardTimers copy]) {
+        @try { [timer invalidate]; } @catch (__unused id e) {}
+    }
+    [tw.springboardTimers removeAllObjects];
+}
+
+static id springboard_timer(NSTimeInterval interval, void (^callback)(void)) {
+    Class timerClass = rl_getClass("NSTimer");
+    if (!timerClass || !callback) return nil;
+    SEL selector = sel_registerName("scheduledTimerWithTimeInterval:repeats:block:");
+    NSMethodSignature *signature = nil;
+    @try { signature = [timerClass methodSignatureForSelector:selector]; } @catch (__unused id e) {}
+    if (!signature || signature.numberOfArguments != 5) return nil;
+    NSInvocation *invocation = [NSInvocation invocationWithMethodSignature:signature];
+    invocation.selector = selector;
+    NSTimeInterval seconds = MAX(interval, 0.02); BOOL repeats = YES;
+    void (^block)(NSTimer *) = ^(__unused NSTimer *timer) { callback(); };
+    [invocation setArgument:&seconds atIndex:2]; [invocation setArgument:&repeats atIndex:3]; [invocation setArgument:&block atIndex:4];
+    @try { [invocation invokeWithTarget:(id)timerClass]; } @catch (__unused id e) { return nil; }
+    id timer = nil; [invocation getReturnValue:&timer]; return timer;
 }
 
 // ---------------- always(): a method replaced by a constant ----------------
@@ -373,7 +461,7 @@ static ScriptFixed *fixed_make(ScriptTweak *tw, NSString *cname, NSString *sname
 }
 
 static ScriptTweak *make_tweak(NSString *identifier) {
-    once(); ScriptTweak *tw = [ScriptTweak new]; tw.identifier = identifier; tw.active = YES; tw.keep = [NSMutableArray array]; tw.switches = [NSMutableArray array]; tw.fixed = [NSMutableArray array];
+    once(); ScriptTweak *tw = [ScriptTweak new]; tw.identifier = identifier; tw.active = YES; tw.keep = [NSMutableArray array]; tw.sourceTimers = [NSMutableArray array]; tw.springboardTimers = [NSMutableArray array]; tw.switches = [NSMutableArray array]; tw.fixed = [NSMutableArray array];
     JSContext *c = [[JSContext alloc] initWithVirtualMachine:gVM]; tw.context = c; c.name = identifier; __weak ScriptTweak *weak = tw;
     c.exceptionHandler = ^(JSContext *cc, JSValue *e) { cc.exception = e; };
     c[@"__log"] = ^(NSString *line) { rl_log(@"[JS %@] %@", identifier, line); };
@@ -389,8 +477,14 @@ static ScriptTweak *make_tweak(NSString *identifier) {
         if (!k || !p || !p.remote) { rl_log(@"[JS %@] hook: SpringBoard has no class %@", identifier, cname); return NO; }
         Class target = meta ? rl_object_getClass((id)k) : k; SEL sel = sel_registerName(sname.UTF8String);
         if (!target || !rl_class_getInstanceMethod(target, sel)) { rl_log(@"[JS %@] hook: %c[%@ %@] does not exist", identifier, meta ? '+' : '-', cname, sname); return NO; }
-        ScriptHook *hk = [ScriptHook new]; hk.tweak = t; hk.fn = fn; hk.name = sname; [t.keep addObject:hk];
-        int token = rl_hook_generic(target, sel, js_hook, (__bridge void *)hk);
+        ScriptHook *hk = [ScriptHook new]; hk.tweak = t; hk.fn = fn; hk.name = sname;
+        Method method = rl_class_getInstanceMethod(target, sel);
+        const char *types = method ? method_getTypeEncoding(method) : NULL;
+        hk.signature = types ? [NSMethodSignature signatureWithObjCTypes:types] : nil;
+        hk.layout = types ? rl_layout_for(types) : NULL;
+        hk.family = rl_sel_family(sname.UTF8String);
+        [t.keep addObject:hk];
+        int token = rl_hook_generic(target, sel, js_hook, (__bridge void *)hk, (__bridge void *)t);
         if (token < 0) { rl_log(@"[JS %@] hook: %c[%@ %@] could not be hooked", identifier, meta ? '+' : '-', cname, sname); return NO; }
         (void)cc; return YES; };
     // filter(): an array argument goes through an NSPredicate in the target itself, on whatever thread the method is called
@@ -399,7 +493,7 @@ static ScriptTweak *make_tweak(NSString *identifier) {
         @try { [NSPredicate predicateWithFormat:format]; } @catch (id e) { rl_log(@"[JS %@] filter: %@", t.identifier, e); format = nil; }
         Class k = format ? rl_getClass(plain.UTF8String) : Nil; if (k && meta) k = object_getClass(k); if (format && !k) rl_log(@"[JS %@] filter: class %@ does not exist", t.identifier, plain);
         int token = k && t ? rl_hook_filter(k, sel_registerName(sname.UTF8String), n, format.UTF8String) : -1;
-        if (token >= 0) { f = [ScriptFixed new]; f->filter = YES; f->token = token; f->wanted = f->on = YES; [t.fixed addObject:f]; fixed_apply(t, f); }
+        if (token >= 0) { rl_hook_set_entry_owner(token, (__bridge void *)t); f = [ScriptFixed new]; f->filter = YES; f->token = token; f->wanted = f->on = YES; [t.fixed addObject:f]; fixed_apply(t, f); }
         return [JSValue valueWithObject:^(BOOL on) { ScriptTweak *t2 = weak; if (!f || !t2) return; f->wanted = on; fixed_apply(t2, f); } inContext:cc]; };
     c[@"__always"] = ^JSValue *(NSString *cname, NSString *sname, int one) {
         JSContext *cc = [JSContext currentContext]; ScriptTweak *t = weak; ScriptFixed *f = t ? fixed_make(t, cname, sname, one) : nil;
@@ -409,10 +503,16 @@ static ScriptTweak *make_tweak(NSString *identifier) {
     c[@"__pref"] = ^JSValue *(NSString *key) { return obj_to_js(prefs_get(identifier, key), [JSContext currentContext]); };
     c[@"__setPref"] = ^(NSString *key, JSValue *v) { id value = v.isBoolean ? @(v.toBool) : v.isNumber ? v.toNumber : v.isString ? v.toString : nil; BOOL known = NO;
         for (NSDictionary *r in prefs_schema(identifier)) known |= [r[@"key"] isEqual:key]; if (value && known) prefs_set(identifier, key, value); else rl_log(@"[JS %@] setPref: %@", identifier, known ? @"a text, a number or true/false is needed" : @"no such setting"); };
-    c[@"__onPrefs"] = ^(JSValue *fn) { ScriptTweak *t = weak; if (!t || !fn.isObject) return; [t.keep addObject:fn];
-        rl_pref_changed(identifier.UTF8String, ^{ dispatch_async(rl_tweak_queue(), ^{ ScriptTweak *t2 = weak; if (t2.active && g_rl_ready) run_guarded(t2, @"onPrefs", ^{ [fn callWithArguments:@[]]; }); }); }); };
+    c[@"__onPrefs"] = ^(JSValue *fn) { ScriptTweak *t = weak; if (!t || !fn.isObject) return; NSUInteger index = t.keep.count; [t.keep addObject:fn];
+        rl_pref_changed(identifier.UTF8String, ^{ dispatch_async(rl_tweak_queue(), ^{ ScriptTweak *t2 = weak; if (t2.active && g_rl_ready && index < t2.keep.count) { JSValue *callback = t2.keep[index]; run_guarded(t2, @"onPrefs", ^{ [callback callWithArguments:@[]]; }); } }); }); };
     c[@"__onSwitch"] = ^(JSValue *fn) { ScriptTweak *t = weak; if (t && fn.isObject) [t.switches addObject:fn]; };
-    c[@"__gone"] = ^(JSValue *target, NSString *sel, double arg) { id o = js_to_obj(target); if (o) rl_when_app_gone(o, sel_registerName(sel.UTF8String), (NSUInteger)arg); };
+    c[@"__gone"] = ^JSValue *(JSValue *target, NSString *sel, double arg) {
+        JSContext *cc = [JSContext currentContext]; id o = js_to_obj(target); RLProxy *p = o ? rl_as_proxy(o) : nil;
+        void *owner = (__bridge void *)weak;
+        uint64_t handle = p && p.remote ? rl_deadman_message_owned(p.remote, sel.UTF8String, (uint64_t)arg, owner) : 0;
+        if (!handle) return [JSValue valueWithUndefinedInContext:cc];
+        return [JSValue valueWithObject:^{ rl_deadman_cancel(handle, owner); } inContext:cc];
+    };
     c[@"__post"] = ^(NSString *name) { notify_post(name.UTF8String); };
     c[@"__traffic"] = ^NSArray *{       // (what goes through a tunnel or from phone to phone is counted on the link below)
         double got = 0, sent = 0; struct ifaddrs *list = NULL; if (getifaddrs(&list)) return @[@0, @0];
@@ -421,18 +521,55 @@ static ScriptTweak *make_tweak(NSString *identifier) {
             const struct if_data *d = i->ifa_data; got += d->ifi_ibytes; sent += d->ifi_obytes; }
         freeifaddrs(list); return @[@(got), @(sent)]; };
     c[@"__after"] = ^JSValue *(double seconds, JSValue *fn, BOOL repeat) {
-        JSContext *cc = [JSContext currentContext]; ScriptTweak *t = weak; if (!t || !fn.isObject) return [JSValue valueWithUndefinedInContext:cc];
-        if (seconds < 0.02) seconds = 0.02;
-        if (!repeat) { dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), rl_tweak_queue(), ^{ ScriptTweak *t2 = weak; if (t2.active && g_rl_ready) run_guarded(t2, @"after", ^{ [fn callWithArguments:@[]]; }); }); return [JSValue valueWithUndefinedInContext:cc]; }
-        dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, rl_tweak_queue());
-        dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), (uint64_t)(seconds * NSEC_PER_SEC), (uint64_t)(seconds * NSEC_PER_SEC / 10));
-        dispatch_block_t turn = ^{ ScriptTweak *t2 = weak; if (t2.active && g_rl_ready) run_guarded(t2, @"every", ^{ [fn callWithArguments:@[]]; }); };
+        JSContext *cc = [JSContext currentContext]; ScriptTweak *t = weak;
+        if (!t.active || !fn.isObject || !isfinite(seconds) || seconds >= (double)INT64_MAX / NSEC_PER_SEC) {
+            return [JSValue valueWithUndefinedInContext:cc];
+        }
+        int64_t interval = (int64_t)(MAX(0.02, seconds) * NSEC_PER_SEC);
+        __block dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, rl_tweak_queue());
+        if (!timer) return [JSValue valueWithUndefinedInContext:cc];
+        dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, interval),
+                                  repeat ? (uint64_t)interval : DISPATCH_TIME_FOREVER, interval / 10);
+        dispatch_block_t turn = ^{
+            if (!timer || dispatch_source_testcancel(timer)) return;
+            ScriptTweak *t2 = weak;
+            if (!repeat) {
+                [t2.sourceTimers removeObject:timer];
+                cancel_source_timer(timer);
+                timer = nil;
+            }
+            if (t2.active && g_rl_ready) run_guarded(t2, repeat ? @"every" : @"after", ^{ [fn callWithArguments:@[]]; });
+        };
 #ifndef RL_APP_ENGINE
         extern dispatch_block_t jinsb_resting(dispatch_source_t source, dispatch_block_t block); turn = jinsb_resting(timer, turn);        // (rests while the display is off)
 #endif
         dispatch_source_set_event_handler(timer, turn);
-        dispatch_resume(timer); [t.keep addObject:timer];
-        return [JSValue valueWithObject:^{ dispatch_source_cancel(timer); } inContext:cc]; };
+        dispatch_resume(timer); [t.sourceTimers addObject:timer];
+        return [JSValue valueWithObject:^{
+            if (timer) {
+                [t.sourceTimers removeObject:timer];
+                cancel_source_timer(timer);
+                timer = nil;
+            }
+        } inContext:cc]; };
+    c[@"__springboardEvery"] = ^JSValue *(double seconds, JSValue *fn) {
+        JSContext *cc = [JSContext currentContext]; ScriptTweak *t = weak;
+        if (!t || !fn.isObject) return [JSValue valueWithUndefinedInContext:cc];
+        if (seconds < 0.02) seconds = 0.02;
+        __block BOOL cancelled = NO, queued = NO;
+        id timer = springboard_timer(seconds, ^{
+            ScriptTweak *t2 = weak; if (!t2 || !t2.active || !g_rl_ready || cancelled || queued) return;
+            queued = YES;
+            dispatch_async(rl_tweak_queue(), ^{
+                if (!cancelled && t2.active && g_rl_ready) run_guarded(t2, @"springboardEvery", ^{ [fn callWithArguments:@[]]; });
+                queued = NO;
+            });
+        });
+        if (!timer) { rl_log(@"[JS %@] springboardEvery: NSTimer API unavailable", t.identifier); return [JSValue valueWithUndefinedInContext:cc]; }
+        [t.springboardTimers addObject:timer];
+        dispatch_block_t cancel = ^{ if (cancelled) return; cancelled = YES; @try { [timer invalidate]; } @catch (__unused id e) {} [t.springboardTimers removeObject:timer]; };
+        return [JSValue valueWithObject:cancel inContext:cc];
+    };
     struct utsname u; uname(&u); CGRect b = UIScreen.mainScreen.bounds;
     c[@"device"] = @{ @"model": @(u.machine), @"system": UIDevice.currentDevice.systemVersion ?: @"", @"width": @(b.size.width), @"height": @(b.size.height), @"scale": @(UIScreen.mainScreen.scale), @"duo": rl_device_is_duo() ? @YES : @NO };
     [c evaluateScript:kPrelude];
@@ -441,9 +578,14 @@ static ScriptTweak *make_tweak(NSString *identifier) {
 
 static BOOL start(NSString *identifier, NSString *script) {
     once(); if (!g_rl_ready || !script.length) return NO;
-    @synchronized (gTweaks) { if (gTweaks[identifier]) { gTweaks[identifier].active = YES; return YES; } }
+    NSDictionary *package = sources_installed_package(identifier);
+    @synchronized (gTweaks) {
+        ScriptTweak *existing = gTweaks[identifier];
+        if (existing) { if (existing.active) return YES; if (!existing.teardownPending) return NO; }
+    }
     if (rl_resident_wanted() && rl_resident_start(identifier, script)) return YES;      // it lives in the target from now on (Resident.m)
-    ScriptTweak *tw = make_tweak(identifier); @synchronized (gTweaks) { gTweaks[identifier] = tw; }
+    ScriptTweak *tw = make_tweak(identifier); tw.sourceVersion = [package[@"version"] isKindOfClass:NSString.class] ? package[@"version"] : @""; tw.sourceScript = [script copy];
+    @synchronized (gTweaks) { gTweaks[identifier] = tw; }
     void (^run)(void) = ^{ run_guarded(tw, @"start", ^{ [tw.context evaluateScript:script withSourceURL:[NSURL URLWithString:[NSString stringWithFormat:@"jinsb://%@/tweak.js", identifier]]]; }); };
     if (rl_on_tweak_thread()) run(); else dispatch_sync(rl_tweak_queue(), run);
     rl_log(@"[JS %@] started", identifier);
@@ -468,25 +610,68 @@ void script_adopt(void) {
 #endif
     rl_resident_adopt(on);
 }
-void script_start_all(void) {
+BOOL script_start_all(void) {
+    BOOL ok = YES;
     for (NSDictionary *p in sources_installed()) {
         if (!for_this_target(p)) continue;
         if (!rl_device_fits(p[@"only"])) rl_log(@"[JS %@] is not for this device", p[@"id"]);
-        else if (rl_tweak_on(p[@"id"])) start(p[@"id"], p[@"script"]);
+        else if (rl_tweak_on(p[@"id"]) && !start(p[@"id"], p[@"script"])) ok = NO;
     }
+    return ok;
+}
+
+static void set_local_tweak_active(ScriptTweak *tw, BOOL active) {
+    if (tw.active == active) return;
+    tw.active = active;
+    for (ScriptFixed *f in [tw.fixed copy]) fixed_apply(tw, f);
+    if (g_rl_ready) for (JSValue *fn in [tw.switches copy]) {
+        run_guarded(tw, @"onSwitch", ^{ [fn callWithArguments:@[@(active)]]; });
+    }
+    if (!active) cancel_tweak_timers(tw, g_rl_ready);
+}
+
+static BOOL destroy_tweak(ScriptTweak *tw) {
+    if (!tw) return YES;
+    BOOL wasActive = tw.active;
+    if (!tw.teardownPending) {
+        set_local_tweak_active(tw, NO);
+        tw.teardownPending = YES;
+    }
+    if (!rl_hooks_wait_quiet()) { rl_log(@"[JS %@] teardown deferred until the hook thread is quiet", tw.identifier); return NO; }
+    rl_deadman_remove_owner((__bridge void *)tw); rl_hooks_remove_owner((__bridge void *)tw);
+    [tw.switches removeAllObjects]; [tw.fixed removeAllObjects]; [tw.keep removeAllObjects]; tw.context = nil; tw.teardownPending = NO;
+    rl_log(@"[JS %@] destroyed%@", tw.identifier, wasActive ? @"" : @" (already inactive)"); return YES;
+}
+static void finish_pending_teardowns(void);
+static void schedule_pending_teardown_retry(void) { dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), rl_tweak_queue(), ^{ finish_pending_teardowns(); }); }
+static void finish_pending_teardowns(void) {
+    NSArray<ScriptTweak *> *all; @synchronized (gTweaks) { all = [gTweaks.allValues copy]; }
+    BOOL pending = NO;
+    for (ScriptTweak *tw in all) if (tw.teardownPending) {
+        if (destroy_tweak(tw)) { @synchronized (gTweaks) { if (gTweaks[tw.identifier] == tw) [gTweaks removeObjectForKey:tw.identifier]; } }
+        else pending = YES;
+    }
+    if (pending) schedule_pending_teardown_retry();
 }
 void script_set_active(NSString *identifier, BOOL active) {
+    if (!rl_on_tweak_thread()) {
+        dispatch_async(rl_tweak_queue(), ^{ script_set_active(identifier, active); });
+        return;
+    }
+    if (active && gRuntimeStopped) {
+        rl_log(@"[JS %@] enable ignored while runtime is stopped", identifier);
+        return;
+    }
     once(); if (rl_resident_has(identifier)) {
-        if (active && !rl_resident_is_active(identifier)) dispatch_async(rl_tweak_queue(), ^{ @autoreleasepool { if (!script_start(identifier)) rl_resident_set_active(identifier, YES); } });      // (on again: with the script as it is installed now)
-        else rl_resident_set_active(identifier, active);
+        if (active && !rl_resident_is_active(identifier)) {
+            if (!script_start(identifier)) rl_resident_set_active(identifier, YES);
+        } else rl_resident_set_active(identifier, active);
         return; }
     ScriptTweak *tw; @synchronized (gTweaks) { tw = gTweaks[identifier]; }
     if (tw) {
         if (tw.active == active) return;
-        tw.active = active; rl_log(@"[JS %@] %@", identifier, active ? @"on" : @"off (its hooks pass the calls on)");
-        // the script puts back what it changed (off) or applies it again (on)
-        void (^tell)(void) = ^{ for (ScriptFixed *f in tw.fixed) fixed_apply(tw, f); if (g_rl_ready) for (JSValue *fn in [tw.switches copy]) run_guarded(tw, @"onSwitch", ^{ [fn callWithArguments:@[@(active)]]; }); };
-        if (rl_on_tweak_thread()) tell(); else dispatch_async(rl_tweak_queue(), tell);
+        rl_log(@"[JS %@] %@", identifier, active ? @"on" : @"off (its hooks pass the calls on)");
+        set_local_tweak_active(tw, active);
     }
     else if (active) script_start(identifier);
 }
@@ -495,27 +680,68 @@ BOOL script_is_running(NSString *identifier) { once(); if (rl_resident_has(ident
 
 void script_set_runtime_stopped(BOOL stopped) {
     gRuntimeStopped = stopped;
-    if (stopped) {
-        for (NSString *identifier in rl_tweak_names()) if (rl_tweak_on(identifier)) script_set_active(identifier, NO);
-        for (NSDictionary *package in sources_installed()) if (rl_tweak_on(package[@"id"])) script_set_active(package[@"id"], NO);
-    }
+}
+
+void script_deactivate_all(void) {
+    once();
+    void (^stop)(void) = ^{
+        NSArray<ScriptTweak *> *all;
+        @synchronized (gTweaks) { all = [gTweaks.allValues copy]; }
+        if (!g_rl_ready || !inj_target_alive()) {
+            for (ScriptTweak *tw in all) {
+                tw.active = NO;
+                cancel_tweak_timers(tw, NO);
+            }
+            return;
+        }
+        for (ScriptTweak *tw in all) set_local_tweak_active(tw, NO);
+
+        NSMutableSet<NSString *> *identifiers = [NSMutableSet setWithArray:rl_tweak_names() ?: @[]];
+        for (NSDictionary *package in sources_installed()) {
+            NSString *identifier = package[@"id"];
+            if (identifier.length) [identifiers addObject:identifier];
+        }
+        for (NSString *identifier in identifiers) {
+            if (rl_resident_has(identifier) && rl_resident_is_active(identifier)) {
+                rl_resident_set_active(identifier, NO);
+            }
+        }
+    };
+    if (rl_on_tweak_thread()) stop(); else dispatch_sync(rl_tweak_queue(), stop);
 }
 
 BOOL script_reload_all(void) {
-    gRuntimeStopped = NO;
-    script_adopt();
-    script_start_all();
-    return YES;
+    if (!g_rl_ready) return NO;
+    __block BOOL ok = YES;
+    void (^reload)(void) = ^{
+        gRuntimeStopped = YES;
+        once();
+        NSArray<ScriptTweak *> *all; @synchronized (gTweaks) { all = [gTweaks.allValues copy]; }
+        for (ScriptTweak *tw in all) set_local_tweak_active(tw, NO);
+        if (!rl_hooks_remove_all()) { rl_log(@"[INJ] refresh deferred: hook thread did not reach a safe point"); ok = NO; return; }
+        for (ScriptTweak *tw in all) {
+            if (destroy_tweak(tw)) { @synchronized (gTweaks) { if (gTweaks[tw.identifier] == tw) [gTweaks removeObjectForKey:tw.identifier]; } }
+            else ok = NO;
+        }
+        if (!ok) { schedule_pending_teardown_retry(); return; }
+        gRuntimeStopped = NO; script_adopt(); rl_hooks_install_pending(); if (!script_start_all()) ok = NO;
+        rl_log(@"[INJ] refresh transaction %@", ok ? @"complete" : @"completed with errors");
+    };
+    if (rl_on_tweak_thread()) reload(); else dispatch_sync(rl_tweak_queue(), reload);
+    return ok;
 }
 
 void script_kill_all(void) {
     gRuntimeStopped = YES;
     rl_resident_adopt(@[]);
     once();
-    NSArray<NSString *> *identifiers;
-    @synchronized (gTweaks) { identifiers = [gTweaks.allKeys copy]; }
-    for (NSString *identifier in identifiers) script_set_active(identifier, NO);
-    rl_log(@"[JS] all script runtimes stopped");
+    NSArray<ScriptTweak *> *all; @synchronized (gTweaks) { all = [gTweaks.allValues copy]; }
+    for (ScriptTweak *tw in all) set_local_tweak_active(tw, NO);
+    BOOL quiet = rl_hooks_remove_all(), pending = !quiet;
+    for (ScriptTweak *tw in all) if (!destroy_tweak(tw)) pending = YES;
+    if (!pending) { @synchronized (gTweaks) { [gTweaks removeAllObjects]; } }
+    else schedule_pending_teardown_retry();
+    rl_log(@"[JS] all script runtimes stopped%@", pending ? @" (cleanup pending)" : @"");
 }
 
 NSString *script_eval(NSString *code) {
