@@ -30,7 +30,7 @@
 #define LARGEST 0x30000u
 #define PART 0x8000u                          // UTF-16 units, small enough even with JSON escaping
 #define MOST 0x200000u                        // maximum supported package size
-static uint64_t g_ctx; static int g_failed; static atomic_bool g_incompatible;   // the JSContext in the target. Everything here happens on the tweak queue, ...
+static uint64_t g_ctx; static int g_failed; static atomic_bool g_incompatible, g_accept_incompatible;   // the JSContext in the target. Everything here happens on the tweak queue, ...
 static void on_queue(void (^block)(void)) { if (rl_on_tweak_thread()) block(); else dispatch_sync(rl_tweak_queue(), block); }
 static void later(void (^block)(void)) { if (rl_on_tweak_thread()) block(); else dispatch_async(rl_tweak_queue(), block); }      // an app that sleeps does not answer: whoever switches one of its tweaks must not wait for that
 static NSMutableDictionary<NSString *, NSNumber *> *tweaks(void) { static NSMutableDictionary *d; static dispatch_once_t once; dispatch_once(&once, ^{ d = [NSMutableDictionary dictionary]; }); return d; }
@@ -148,9 +148,12 @@ static BOOL ready(BOOL make) {
     if (there) {
         g_ctx = there; NSString *v = js(@"String(__jinsb.build)");
         if (![build_id() isEqualToString:v ?: @""]) {
-            g_incompatible = YES;
-            rl_log(@"[STAY] resident engine version differs. Respring before starting this build; no new hooks were installed.");
-            return NO;
+            if (!g_accept_incompatible) {
+                g_incompatible = YES;
+                rl_log(@"[STAY] resident engine version differs. Respring before starting this build; no new hooks were installed.");
+                return NO;
+            }
+            rl_log(@"[STAY] WARNING: reusing a resident engine from another build without a respring; old hooks may remain active");
         }
         NSString *l = js(@"__jinsb.list()");
         NSArray *list = l ? [NSJSONSerialization JSONObjectWithData:[l dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil] : nil;
@@ -169,6 +172,11 @@ static BOOL ready(BOOL make) {
 }
 
 BOOL rl_resident_incompatible(void) { return g_incompatible; }
+void rl_resident_accept_incompatible(void) {
+    atomic_store(&g_accept_incompatible, true);
+    atomic_store(&g_incompatible, false);
+    rl_log(@"[STAY] user accepted the unsafe no-respring resident-engine override");
+}
 BOOL rl_resident_check_engine(void) {
     on_queue(^{ ready(NO); });
     return !g_incompatible;

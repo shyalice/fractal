@@ -1044,7 +1044,70 @@ static void run_cleanup_in_background(dispatch_block_t work) {
         preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:T(@"Later") style:UIAlertActionStyleCancel handler:nil]];
     [alert addAction:[UIAlertAction actionWithTitle:T(@"Respring") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) { [self respringPreview]; }]];
+    [alert addAction:[UIAlertAction actionWithTitle:T(@"Skip respring (unsafe)") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        [self confirmUnsafeEngineReuse];
+    }]];
     [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)confirmUnsafeEngineReuse {
+    if (self.cardOpen || self.presentedViewController || self.tabBarController.presentedViewController || !self.view.window) return;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:T(@"Skip respring anyway?")
+        message:T(@"This reuses the old engine inside SpringBoard. Old hooks may remain active and Fractal or SpringBoard may become unstable. Only continue if you accept that risk.")
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:T(@"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:T(@"I accept, continue") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        [self retryUnsafeResidentStart];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)retryUnsafeResidentStart {
+    if (self.cardOpen || self.isInjectionBusy || !g_rl_ready || !g_inj_ready) return;
+    rl_resident_accept_incompatible();
+    [self beginFreshSession];
+    self.injectionBusy = YES;
+    self.running = YES;
+    self.stopped = NO;
+    self.startButton.enabled = NO;
+    self.startButton.accessibilityValue = @"Starting";
+    set_pref(kUnsettled, YES);
+    keep_injecting(YES);
+    UIApplication.sharedApplication.idleTimerDisabled = YES;
+    [self updateRefreshVisibility];
+    [self animateLayoutOver:0.34];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        app_log("[INJ] Retrying with the user-approved no-respring override");
+        int error = rl_start();
+        if (!error) {
+            app_log("[INJ] Acquiring keep-alive");
+            rl_keepalive();
+            keep_injected();
+            app_log("=== ready (unsafe no-respring override) ===");
+        } else {
+            keep_stopping();
+            app_log("[INJ] RESULT: unsafe no-respring retry failed");
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.injectionBusy = NO;
+            self.startButton.enabled = YES;
+            self.startButton.accessibilityValue = nil;
+            if (error) {
+                self.running = NO;
+                settled();
+                UIApplication.sharedApplication.idleTimerDisabled = NO;
+            } else {
+                [self.runView setPreviewComplete:YES animated:YES];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                    if (self.isRunning && !self.needsRelaunch) settled();
+                });
+            }
+            [self appendCurrentLogLines];
+            [self updateRefreshVisibility];
+            [self animateLayoutOver:0.28];
+            if (error) [self showPreviewAlertWithTitle:T(@"Start") message:T(@"The no-respring retry failed. Respring SpringBoard before trying again.") button:T(@"OK")];
+        });
+    });
 }
 
 - (void)respringPreview {

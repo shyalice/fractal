@@ -700,8 +700,11 @@ static id np_alloc(Class c) { static IMP imp; SEL s = sel_registerName("allocWit
 // ---------------- start ----------------
 int rl_start(void) {
     if (!g_inj_ready) return -1; caches(); twins_load();
-    static pthread_t t; if (g_inj_excname) pthread_create(&t, NULL, rl_hook_thread_main, NULL);        // (the keyboard: calls, no hooks)
-    g_rl_ready = 1;
+    static pthread_t t; static BOOL threadStarted;
+    if (!g_rl_ready) {
+        if (g_inj_excname && !threadStarted) { pthread_create(&t, NULL, rl_hook_thread_main, NULL); threadStarted = YES; }        // (the keyboard: calls, no hooks)
+        g_rl_ready = 1;
+    }
     if (!rl_resident_check_engine()) return -2;
 #ifdef RL_APP_ENGINE        // only scripts run in an app; the compiled tweaks are SpringBoard's
     rl_hooks_install_pending(); script_adopt();

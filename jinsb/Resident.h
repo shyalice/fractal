@@ -6,6 +6,10 @@
 BOOL rl_resident_wanted(void);
 BOOL rl_resident_check_engine(void);
 BOOL rl_resident_incompatible(void);
+// Explicit, user-confirmed escape hatch for a build mismatch. This reuses the resident
+// engine in SpringBoard instead of proving that a respring removed it; callers must warn
+// that this is unsafe and may leave old hooks active.
+void rl_resident_accept_incompatible(void);
 // Starts a script in the target. NO = this engine is not possible here or the script failed: Script.m's own engine takes it.
 BOOL rl_resident_start(NSString *identifier, NSString *script);
 // The script of a tweak that is part of this app and can live in SpringBoard (tweak_sources/<name>/stay.js); nil = it has none,

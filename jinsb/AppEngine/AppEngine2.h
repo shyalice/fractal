@@ -185,6 +185,7 @@
 #define rl_resident_eval ae2_rl_resident_eval
 #define rl_resident_has ae2_rl_resident_has
 #define rl_resident_incompatible ae2_rl_resident_incompatible
+#define rl_resident_accept_incompatible ae2_rl_resident_accept_incompatible
 #define rl_resident_is_active ae2_rl_resident_is_active
 #define rl_resident_set_active ae2_rl_resident_set_active
 #define rl_resident_start ae2_rl_resident_start
