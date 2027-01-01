@@ -10,6 +10,7 @@
 #import "Bridge.h"
 #import "Kernel.h"
 #import "Script.h"
+#import "Resident.h"
 #import "KeepRunning.h"
 #import "Inject.h"
 #include <stdatomic.h>
@@ -63,7 +64,9 @@ static void inject_hook(void) {
 #define LOG_MAX 4000000
 NSString *const AppLogDidChange = @"AppLogDidChange";
 static NSMutableString *gLog;
+static NSUInteger gLogStart;
 static FILE *gLogFile;
+static BOOL gLogFlushPending;
 static _Atomic int gLogNotificationQueued;
 static dispatch_queue_t gLogIO;
 static NSString *Docs(void) { return NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject; }
@@ -91,8 +94,16 @@ static void persist_log_line(NSString *line) {
     if (gLogFile) {
         BOOL durable = [line hasPrefix:@"[INJ]"] || [line hasPrefix:@"[HOOK]"] || [line hasPrefix:@"[K]"] || [line hasPrefix:@"==="];
         fprintf(gLogFile, "%s\n", line.UTF8String ?: "(non-utf8 line)");
-        fflush(gLogFile);
-        if (durable) fcntl(fileno(gLogFile), F_FULLFSYNC);
+        if (durable) {
+            fflush(gLogFile);
+            fcntl(fileno(gLogFile), F_FULLFSYNC);
+        } else if (!gLogFlushPending) {
+            gLogFlushPending = YES;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), gLogIO, ^{
+                if (gLogFile) fflush(gLogFile);
+                gLogFlushPending = NO;
+            });
+        }
     }
 }
 void app_log(const char *line) {
@@ -100,7 +111,12 @@ void app_log(const char *line) {
     NSString *s = [NSString stringWithUTF8String:line ?: ""] ?: @"(non-utf8 line)";
     @synchronized (gLog) {
         [gLog appendFormat:@"%@\n", s];
-        if (gLog.length > 1500000) [gLog deleteCharactersInRange:NSMakeRange(0, 500000)];
+        if (gLog.length > 1500000) {
+            NSRange newline = [gLog rangeOfString:@"\n" options:0 range:NSMakeRange(500000, gLog.length - 500000)];
+            NSUInteger end = newline.location == NSNotFound ? gLog.length : NSMaxRange(newline);
+            [gLog deleteCharactersInRange:NSMakeRange(0, end)];
+            gLogStart += end;
+        }
     }
 
 
@@ -117,6 +133,29 @@ void app_log(const char *line) {
 }
 NSString *app_log_text(void) { ensure_log_loaded(); @synchronized (gLog) { return [gLog copy]; } }
 
+static NSString *log_updates(NSUInteger *cursor, BOOL *reset, NSUInteger rowLimit) {
+    ensure_log_loaded();
+    @synchronized (gLog) {
+        NSUInteger end = gLogStart + gLog.length;
+        NSUInteger start = (*reset || *cursor < gLogStart || *cursor > end) ? gLogStart : *cursor;
+        NSUInteger offset = start - gLogStart, from = gLog.length;
+        for (NSUInteger row = 0; row <= rowLimit && from > offset; row++) {
+            // gLog normally ends with a newline, which adds no row.
+            NSRange newline = [gLog rangeOfString:@"\n" options:NSBackwardsSearch range:NSMakeRange(offset, from - offset)];
+            if (newline.location == NSNotFound) { from = offset; break; }
+            from = newline.location;
+        }
+        *reset |= start != *cursor || from > offset;
+        if (from > offset) offset = from + 1;
+        *cursor = end;
+        return [gLog substringFromIndex:offset];
+    }
+}
+static BOOL has_log_lines(void) {
+    ensure_log_loaded();
+    @synchronized (gLog) { return gLog.length != 0; }
+}
+
 static void reset_persisted_log(void) {
     ensure_log_loaded();
     dispatch_sync(gLogIO, ^{
@@ -126,7 +165,7 @@ static void reset_persisted_log(void) {
         [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
         [[NSFileManager defaultManager] removeItemAtPath:oldPath error:nil];
     });
-    @synchronized (gLog) { [gLog setString:@""]; }
+    @synchronized (gLog) { gLogStart += gLog.length + 1; [gLog setString:@""]; }
 }
 
 NSString *clean_old_models(void) {
@@ -157,6 +196,7 @@ void inject_in_background_until(double latest, void (^done)(NSString *why)) {
         prefs_keep_copy();
         MainViewController *controller = MainViewController.shared;
         if (g_rl_ready) {
+            if (rl_resident_incompatible()) { if (done) done(T(@"Respring SpringBoard before starting this version of Fractal.")); return; }
             if (done) done(controller.needsRelaunch ? T(@"Reopen Fractal before starting tweaks again.") : nil);
             return;
         }
@@ -178,7 +218,8 @@ void inject_in_background_until(double latest, void (^done)(NSString *why)) {
         [controller injectThen:^{
             g_inj_latest = 0;
             NSString *why = nil;
-            if (!g_rl_ready) why = T(@"The injection failed. Open jinsb to see the log.");
+            if (rl_resident_incompatible()) why = T(@"Respring SpringBoard before starting this version of Fractal.");
+            else if (!g_rl_ready) why = T(@"The injection failed. Open jinsb to see the log.");
             else if (!g_rl_keepalive && application.applicationState == UIApplicationStateBackground) {
                 dispatch_async(rl_tweak_queue(), ^{ rl_hooks_remove_all(); });
                 why = T(@"iOS does not let jinsb run in the background. Open jinsb instead.");
@@ -250,14 +291,13 @@ void kill_in_background(void (^done)(NSString *why)) {
 @property (nonatomic) NSUInteger controlTransitionVersion;
 @property (nonatomic) CGRect stableContentFrame;
 @property (nonatomic) CGSize stableContentSize;
-@property (nonatomic) NSMutableArray<NSString *> *logMessages;
-@property (nonatomic) NSUInteger displayedLogCount;
-@property (nonatomic, copy) NSString *displayedLogTail;
+@property (nonatomic) NSUInteger logCursor, displayedLogCount;
 @property (nonatomic) BOOL sceneInactive;
 @property (nonatomic) BOOL homeVisible;
 @property (nonatomic) BOOL cardOpen;
 @property (nonatomic) BOOL stopped;
 @property (nonatomic) BOOL stopping;
+@property (nonatomic) BOOL requiresFreshProcess;
 @property (nonatomic, copy) void (^completionAfterInject)(void);
 @end
 
@@ -287,9 +327,6 @@ static void run_cleanup_in_background(dispatch_block_t work) {
     [super viewDidLoad];
     self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
     self.view.backgroundColor = UIColor.clearColor;
-    self.logMessages = [NSMutableArray arrayWithArray:[app_log_text() componentsSeparatedByString:@"\n"]];
-    if (self.logMessages.lastObject.length == 0) [self.logMessages removeLastObject];
-    self.displayedLogCount = 0;
 
     self.runView = [[FractalRunView alloc] initWithFrame:CGRectZero];
     __weak typeof(self) weakSelf = self;
@@ -651,38 +688,35 @@ static void run_cleanup_in_background(dispatch_block_t work) {
 }
 
 - (void)appendCurrentLogLines {
-    NSArray<NSString *> *lines = [app_log_text() componentsSeparatedByString:@"\n"];
-    if (lines.lastObject.length == 0) lines = [lines subarrayWithRange:NSMakeRange(0, lines.count - 1)];
-    NSString *tail = lines.lastObject ?: @"";
-    BOOL retainedPrefixChanged = self.logMessages.count > 0 && lines.count > 0 &&
-        ![self.logMessages.firstObject isEqualToString:lines.firstObject];
-    BOOL retainedTailChanged = self.displayedLogTail.length > 0 && ![self.displayedLogTail isEqualToString:tail];
-    if (lines.count < self.displayedLogCount || retainedPrefixChanged ||
-        (lines.count == self.displayedLogCount && retainedTailChanged)) {
-        [self.runView resetLogs];
-        [self.logMessages removeAllObjects];
-        self.displayedLogCount = 0;
-        self.displayedLogTail = nil;
+    static const NSUInteger visibleLimit = 250, rebuildAt = 350;
+    NSUInteger cursor = self.logCursor;
+    BOOL reset = NO;
+    NSString *delta = log_updates(&cursor, &reset, visibleLimit);
+    if (!delta.length && !reset) return;
+    NSArray<NSString *> *lines = [delta componentsSeparatedByString:@"\n"];
+    if (!reset && self.displayedLogCount + lines.count > rebuildAt) {
+        reset = YES;
+        lines = [log_updates(&cursor, &reset, visibleLimit) componentsSeparatedByString:@"\n"];
     }
-    if (lines.count == self.displayedLogCount) return;
+    if (reset) {
+        [self.runView resetLogs];
+        self.displayedLogCount = 0;
+    }
+    self.logCursor = cursor;
     NSMutableArray<FractalLogEntry *> *entries = [NSMutableArray array];
-    for (NSUInteger index = self.displayedLogCount; index < lines.count; index++) {
-        NSString *line = lines[index];
+    for (NSString *line in lines) {
         if (!line.length) continue;
         FractalLogKind kind = ([line hasPrefix:@"==="] || [line containsString:@"RESULT:"] || [line containsString:@"started"])
             ? FractalLogKindStep : FractalLogKindInfo;
-        FractalLogEntry *entry = [[FractalLogEntry alloc] initWithMessage:line kind:kind];
-        [entries addObject:entry];
-        [self.logMessages addObject:line];
+        [entries addObject:[[FractalLogEntry alloc] initWithMessage:line kind:kind]];
     }
-    self.displayedLogCount = lines.count;
-    self.displayedLogTail = tail;
-    if (entries.count) [self.runView appendLogEntries:entries];
+    self.displayedLogCount += entries.count;
+    [self.runView appendLogEntries:entries];
     [self updateLogActions];
 }
 
 - (void)logsDidChange:(NSNotification *)notification {
-    if (self.runView.active) [self appendCurrentLogLines];
+    if (self.runView.active && !self.sceneInactive && self.viewIfLoaded.window) [self appendCurrentLogLines];
 }
 
 - (void)startInjection {
@@ -690,20 +724,13 @@ static void run_cleanup_in_background(dispatch_block_t work) {
     [self inject];
 }
 
-- (void)appendSessionLogs:(NSArray<FractalLogEntry *> *)entries {
-    BOOL hadLogs = self.logMessages.count > 0;
-    for (FractalLogEntry *entry in entries) {
-        [self.logMessages addObject:entry.message];
-    }
-    [self.runView appendLogEntries:entries];
-    if (!hadLogs) [self updateLogActions];
-}
-
 - (void)inject {
     if (self.cardOpen || self.isInjectionBusy) return;
     if (g_rl_ready) {
+        if (rl_resident_incompatible()) { [self promptForEngineRespring]; return; }
         if (self.stopped) {
-            [self promptForRelaunch];
+            if (self.requiresFreshProcess || !inj_target_alive()) [self promptForRelaunch];
+            else [self resumeStoppedRuntime];
             return;
         }
         [self appendCurrentLogLines];
@@ -746,7 +773,10 @@ static void run_cleanup_in_background(dispatch_block_t work) {
             if (keep_is_on(kKeepRunning)) rl_log(@"Injected");
             else rl_log(@"Keep this app open in the background: closing it or a respring removes the tweaks.");
         } else {
-            app_log("[INJ] RESULT: bootstrap failed");
+            if (rl_resident_incompatible()) {
+                keep_stopping();
+                app_log("[INJ] RESULT: respring required for a different resident engine");
+            } else app_log("[INJ] RESULT: bootstrap failed");
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             self.injectionBusy = NO;
@@ -773,6 +803,7 @@ static void run_cleanup_in_background(dispatch_block_t work) {
             void (^done)(void) = self.completionAfterInject;
             self.completionAfterInject = nil;
             if (done) done();
+            if (error && rl_resident_incompatible()) [self promptForEngineRespring];
         });
     });
 }
@@ -785,9 +816,7 @@ static void run_cleanup_in_background(dispatch_block_t work) {
 
 - (void)clearSessionLogState {
     reset_persisted_log();
-    [self.logMessages removeAllObjects];
     self.displayedLogCount = 0;
-    self.displayedLogTail = nil;
     [self.runView resetLogs];
     [self updateLogActions];
 }
@@ -795,7 +824,7 @@ static void run_cleanup_in_background(dispatch_block_t work) {
 - (void)promptForRelaunch {
     if (!self.view.window || self.presentedViewController || self.tabBarController.presentedViewController) return;
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:T(@"Restart Fractal")
-                                                                   message:T(@"Close Fractal, then reopen it and tap Start to start a new tweak session.")
+                                                                   message:T(@"This session needs a fresh process. Close Fractal, reopen it and tap Start.")
                                                             preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:T(@"Cancel") style:UIAlertActionStyleCancel handler:nil]];
     [alert addAction:[UIAlertAction actionWithTitle:T(@"Close Fractal") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
@@ -803,6 +832,58 @@ static void run_cleanup_in_background(dispatch_block_t work) {
         dispatch_async(gLogIO, ^{ exit(EXIT_SUCCESS); });
     }]];
     [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)resumeStoppedRuntime {
+    self.injectionBusy = YES;
+    self.startButton.enabled = NO;
+    self.startButton.accessibilityValue = @"Starting";
+    [self.runView setPreviewComplete:NO animated:NO];
+    app_log("[INJ] starting a new tweak set on the existing session");
+    run_cleanup_in_background(^{
+        BOOL reusable = script_can_resume();
+        BOOL ok = NO;
+        BOOL unloaded = YES;
+        if (reusable) {
+            keep_injecting(YES);
+            ok = script_resume_all();
+            if (ok) {
+                rl_keepalive();
+                keep_injected();
+                app_log("=== ready ===");
+            } else {
+                keep_stopping();
+                BOOL detach = !script_can_resume();
+                unloaded = script_kill_all(detach);
+                reusable = !detach && unloaded;
+                if (unloaded) rl_stop_keepalive();
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.injectionBusy = NO;
+            self.startButton.enabled = YES;
+            self.startButton.accessibilityValue = nil;
+            self.requiresFreshProcess = !reusable;
+            self.running = ok || !unloaded;
+            self.stopped = !ok && unloaded;
+            self.stopping = !unloaded;
+            if (ok) {
+                UIApplication.sharedApplication.idleTimerDisabled = YES;
+                [self.runView setPreviewComplete:YES animated:YES];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                    if (self.isRunning && !self.needsRelaunch) settled();
+                });
+            }
+            [self appendCurrentLogLines];
+            [self updateRefreshVisibility];
+            [self animateLayoutOver:0.28];
+            if (!ok) {
+                if (!unloaded) [self showPreviewAlertWithTitle:@"Start" message:@"Cleanup is still pending. Try Stop again before restarting." button:@"OK"];
+                else if (self.requiresFreshProcess) [self promptForRelaunch];
+                else [self showPreviewAlertWithTitle:@"Start" message:@"Could not start the new tweak session. Try Start again." button:@"OK"];
+            }
+        });
+    });
 }
 
 - (void)stopInjection {
@@ -823,14 +904,18 @@ static void run_cleanup_in_background(dispatch_block_t work) {
     self.startButton.enabled = NO;
     [self updateRefreshVisibility];
     app_log("[INJ] stopping: unloading tweak runtimes");
+    BOOL alreadyRequiresFreshProcess = self.requiresFreshProcess;
     run_cleanup_in_background(^{
+        BOOL detach = alreadyRequiresFreshProcess || !script_can_resume();
         keep_stopping();
-        BOOL stopped = script_kill_all();
+        BOOL stopped = script_kill_all(detach);
         if (stopped) rl_stop_keepalive();
-        app_log(stopped ? "[INJ] stop complete; reopen Fractal to start again" : "[INJ] stop incomplete: tap Stop to retry");
+        app_log(stopped ? (detach ? "[INJ] stop complete; native hooks require a fresh app process" : "[INJ] stop complete; session ready for Start") :
+                          "[INJ] stop incomplete: tap Stop to retry");
         dispatch_async(dispatch_get_main_queue(), ^{
             self.injectionBusy = NO;
             self.stopping = !stopped;
+            self.requiresFreshProcess = detach;
             self.startButton.enabled = YES;
             if (stopped) {
                 self.running = NO;
@@ -871,33 +956,34 @@ static void run_cleanup_in_background(dispatch_block_t work) {
             app_log(ok ? "[INJ] refresh complete" : "[INJ] refresh completed with tweak errors");
             [self appendCurrentLogLines];
             [self updateRefreshVisibility];
+            if (!ok) [self showPreviewAlertWithTitle:@"Refresh" message:@"Some tweaks could not be refreshed in this session. See the log for details." button:@"OK"];
         });
     });
 }
 
 - (NSString *)logText {
-    return [self.logMessages componentsJoinedByString:@"\n"];
+    return app_log_text();
 }
 
 - (void)updateLogActions {
-    BOOL hasLogs = self.logMessages.count > 0;
+    BOOL hasLogs = has_log_lines();
     self.logCopyButton.enabled = hasLogs;
     self.shareButton.enabled = hasLogs;
     self.clearLogsItem.enabled = hasLogs;
 }
 
 - (void)clearLogs {
-    if (self.cardOpen || self.logMessages.count == 0) return;
+    if (self.cardOpen || !has_log_lines()) return;
     reset_persisted_log();
-    [self.logMessages removeAllObjects];
     [self.runView resetLogs];
+    self.logCursor = 0;
     self.displayedLogCount = 0;
     [self updateLogActions];
     UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, @"Logs cleared");
 }
 
 - (void)copyLogs {
-    if (self.cardOpen || self.logMessages.count == 0) {
+    if (self.cardOpen || !has_log_lines()) {
         return;
     }
     UIPasteboard.generalPasteboard.string = [self logText];
@@ -906,7 +992,7 @@ static void run_cleanup_in_background(dispatch_block_t work) {
 }
 
 - (void)shareLogs:(UIBarButtonItem *)sender {
-    if (self.cardOpen || self.logMessages.count == 0) {
+    if (self.cardOpen || !has_log_lines()) {
         return;
     }
     UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[[self logText]]
@@ -948,6 +1034,17 @@ static void run_cleanup_in_background(dispatch_block_t work) {
 
 - (void)closeLogReader {
     [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)promptForEngineRespring {
+    if (self.cardOpen || self.presentedViewController || self.tabBarController.presentedViewController || !self.view.window) return;
+    if (!inj_target_alive()) { [self promptForRelaunch]; return; }
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:T(@"Respring required")
+        message:T(@"SpringBoard still has the previous Fractal engine. Respring to load this version safely.")
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:T(@"Later") style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:T(@"Respring") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) { [self respringPreview]; }]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)respringPreview {

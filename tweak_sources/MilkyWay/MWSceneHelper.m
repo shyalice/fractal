@@ -247,6 +247,10 @@ static NSMutableDictionary *_keepAliveTimers = nil;
     NSLog(@"[MilkyWayReborn] Keep-alive timer started for %@", bundleID);
 }
 
++ (void)stopAllKeepAlive {
+    for (NSString *bundleID in [_keepAliveTimers.allKeys copy]) [self stopKeepAliveForBundleID:bundleID];
+}
+
 + (void)stopKeepAliveForBundleID:(NSString *)bundleID {
     if (!bundleID || !_keepAliveTimers) return;
     dispatch_source_t timer = _keepAliveTimers[bundleID];

@@ -139,15 +139,7 @@ static CGFloat mw_orientationAngle(NSInteger o) { return o == 2 ? M_PI : o == 3 
         self = [super initWithFrame:[UIScreen mainScreen].bounds];
     }
 
-    if (self) {
-        if (![MWPassthroughWindow followsSceneRotation]) {
-            [[UIDevice currentDevice] beginGeneratingDeviceOrientationNotifications];
-            [[NSNotificationCenter defaultCenter] addObserver:self
-                                                     selector:@selector(deviceOrientationDidChange:)
-                                                         name:UIDeviceOrientationDidChangeNotification
-                                                       object:nil];
-        }
-    }
+
     return self;
 }
 
@@ -187,7 +179,21 @@ static CGFloat mw_orientationAngle(NSInteger o) { return o == 2 ? M_PI : o == 3 
     return (view == self) ? nil : view;
 }
 
+- (void)setOrientationTracking:(BOOL)enabled {
+    if (enabled && [MWPassthroughWindow followsSceneRotation]) enabled = NO;
+    if (self.trackingOrientation == enabled) return;
+    self.trackingOrientation = enabled;
+    if (enabled) {
+        [[UIDevice currentDevice] beginGeneratingDeviceOrientationNotifications];
+        [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(deviceOrientationDidChange:)
+            name:UIDeviceOrientationDidChangeNotification object:nil];
+    } else {
+        [[NSNotificationCenter defaultCenter] removeObserver:self name:UIDeviceOrientationDidChangeNotification object:nil];
+        [[UIDevice currentDevice] endGeneratingDeviceOrientationNotifications];
+    }
+}
 - (void)deviceOrientationDidChange:(NSNotification *)notification {
+    if (!self.trackingOrientation || self.hidden) return;
     UIDevice *device = notification.object;
     UIDeviceOrientation orientation = device.orientation;
 

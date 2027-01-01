@@ -101,13 +101,18 @@ void mw_keyboard_attach(MWWindowView *window) {
         if (!handle) { NSLog(@"[MilkyWay] keyboard: no scene handle for %@ (manager %@)", bundle, manager); return; }
         UIViewController *path = window.keyboardPath;           // one for the life of the window: UIKit raises when a view gets a second controller
         if (!path) { path = [[UIViewController alloc] init]; path.view = window; window.keyboardPath = path; }
-        mw_attached[bundle] = @{ @"handle": handle, @"manager": manager, @"path": path };
+        NSMutableDictionary *attachment = [@{ @"handle": handle, @"manager": manager, @"path": path } mutableCopy];
+        mw_attached[bundle] = attachment;
         mw_list(manager, handle, YES);
         Class extension = NSClassFromString(@"_UISceneEventDeferringExtension"), host = NSClassFromString(@"_UISceneEventDeferringHostComponent");
         if (!extension || !host) { NSLog(@"[MilkyWay] keyboard: UIKit has no event deferring for scenes here"); return; }
         if (![scene conformsToExtension:extension]) [scene addExtension:extension];
         id component = [scene componentForExtension:extension ofClass:host];
-        [component setValue:path forKey:@"_firstResponderTrackingSelectionPath"];
+        if (component) {
+            attachment[@"component"] = component;
+            attachment[@"previousPath"] = [component valueForKey:@"_firstResponderTrackingSelectionPath"] ?: [NSNull null];
+            [component setValue:path forKey:@"_firstResponderTrackingSelectionPath"];
+        }
         uint8_t flags = 0; rl_ivar_bytes(component, "_flags", &flags, sizeof flags, 0);
         if (!(flags & 1)) [component sceneDidActivate:scene];      // (it was added to a scene that runs already: nobody else tells it)
         NSLog(@"[MilkyWay] keyboard: ready for %@ (%@)", bundle, component);
@@ -115,5 +120,14 @@ void mw_keyboard_attach(MWWindowView *window) {
 }
 void mw_keyboard_detach(NSString *bundle) {
     NSDictionary *d = bundle ? mw_attached[bundle] : nil; if (!d) return; [mw_attached removeObjectForKey:bundle];
+    @try {
+        id component = d[@"component"], previous = d[@"previousPath"];
+        if (component && [[component valueForKey:@"_firstResponderTrackingSelectionPath"] isEqual:d[@"path"]])
+            [component setValue:previous == [NSNull null] ? nil : previous forKey:@"_firstResponderTrackingSelectionPath"];
+    } @catch (id e) { NSLog(@"[MilkyWay] restore keyboard path: %@: %@", bundle, e); }
     @try { mw_list(d[@"manager"], d[@"handle"], NO); } @catch (id e) { NSLog(@"[MilkyWay] keyboard: %@: %@", bundle, e); }
+}
+
+void mw_keyboard_detach_all(void) {
+    for (NSString *bundle in [mw_attached.allKeys copy]) mw_keyboard_detach(bundle);
 }

@@ -34,12 +34,13 @@ if (!hook(VIEW, "applyStyleAttributes:", (self, orig, attributes) => {
   const waiting = latest; latest = attributes; if (!waiting) after(0.25, () => { const a = latest; latest = null; if (a) paint(a); });
 })) throw new Error("no status bar");
 
-every(1, () => {
+function startSampling() { every(1, () => {
   if (!(++ticks & 1)) {                           // after the phone was locked the window can be hidden, or in a scene that is gone
     const s = window.windowScene(), lost = !s || s.activationState() === -1, hidden = window.isHidden();
     if (lost || hidden) { const other = lost ? scene() : null; if (other) window.setWindowScene_(other); window.setHidden_(false); layout(true); }
   }
   const now = traffic(), t = Date.now(), seconds = Math.max(0.5, (t - at) / 1000), down = Math.max(0, now[0] - last[0]) / seconds, up = Math.max(0, now[1] - last[1]) / seconds; last = now; at = t; write(up, down);
-});
+}); }
+startSampling();
 write(0, 0); looks(); window.setHidden_(false); onPrefs(() => { if (beside()) quit(WHY); else looks(); });
-onSwitch(on => { if (on) { last = traffic(); at = Date.now(); } window.setHidden_(!on); });
+onSwitch(on => { if (on) { last = traffic(); at = Date.now(); startSampling(); } else latest = null; window.setHidden_(!on); });

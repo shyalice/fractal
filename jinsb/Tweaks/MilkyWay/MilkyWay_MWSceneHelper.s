@@ -2267,6 +2267,142 @@ ___destroy_helper_block_e8_32s:         ; @__destroy_helper_block_e8_32s
 	b	_objc_release
 	.cfi_endproc
                                         ; -- End function
+	.p2align	2                               ; -- Begin function +[MWSceneHelper stopAllKeepAlive]
+"+[MWSceneHelper stopAllKeepAlive]":    ; @"\01+[MWSceneHelper stopAllKeepAlive]"
+	.cfi_startproc
+; %bb.0:
+	pacibsp
+	sub	sp, sp, #304
+	stp	x28, x27, [sp, #208]            ; 16-byte Folded Spill
+	stp	x26, x25, [sp, #224]            ; 16-byte Folded Spill
+	stp	x24, x23, [sp, #240]            ; 16-byte Folded Spill
+	stp	x22, x21, [sp, #256]            ; 16-byte Folded Spill
+	stp	x20, x19, [sp, #272]            ; 16-byte Folded Spill
+	stp	x29, x30, [sp, #288]            ; 16-byte Folded Spill
+	add	x29, sp, #288
+	.cfi_def_cfa w29, 16
+	.cfi_offset w30, -8
+	.cfi_offset w29, -16
+	.cfi_offset w19, -24
+	.cfi_offset w20, -32
+	.cfi_offset w21, -40
+	.cfi_offset w22, -48
+	.cfi_offset w23, -56
+	.cfi_offset w24, -64
+	.cfi_offset w25, -72
+	.cfi_offset w26, -80
+	.cfi_offset w27, -88
+	.cfi_offset w28, -96
+	mov	x19, x0
+Lloh172:
+	adrp	x8, ___stack_chk_guard@GOTPAGE
+Lloh173:
+	ldr	x8, [x8, ___stack_chk_guard@GOTPAGEOFF]
+Lloh174:
+	ldr	x8, [x8]
+	stur	x8, [x29, #-88]
+	movi.2d	v0, #0000000000000000
+	stp	q0, q0, [sp]
+	stp	q0, q0, [sp, #32]
+Lloh175:
+	adrp	x8, __keepAliveTimers@PAGE
+Lloh176:
+	ldr	x0, [x8, __keepAliveTimers@PAGEOFF]
+Lloh177:
+	adrp	x8, _OBJC_SELECTOR_REFERENCES_.73@PAGE
+Lloh178:
+	ldr	x1, [x8, _OBJC_SELECTOR_REFERENCES_.73@PAGEOFF]
+	bl	_objc_msgSend
+	mov	x29, x29
+	bl	_objc_retainAutoreleasedReturnValue
+	mov	x21, x0
+Lloh179:
+	adrp	x8, _OBJC_SELECTOR_REFERENCES_.128@PAGE
+Lloh180:
+	ldr	x1, [x8, _OBJC_SELECTOR_REFERENCES_.128@PAGEOFF]
+	bl	_objc_msgSend
+	mov	x20, x0
+	mov	x0, x21
+	bl	_objc_release
+Lloh181:
+	adrp	x8, _OBJC_SELECTOR_REFERENCES_.17@PAGE
+Lloh182:
+	ldr	x21, [x8, _OBJC_SELECTOR_REFERENCES_.17@PAGEOFF]
+	mov	x2, sp
+	add	x3, sp, #72
+	mov	x0, x20
+	mov	x1, x21
+	mov	w4, #16                         ; =0x10
+	bl	_objc_msgSend
+	cbz	x0, LBB11_7
+; %bb.1:
+	mov	x22, x0
+	ldr	x8, [sp, #16]
+	ldr	x24, [x8]
+	adrp	x25, _OBJC_SELECTOR_REFERENCES_.120@PAGE
+LBB11_2:                                ; =>This Loop Header: Depth=1
+                                        ;     Child Loop BB11_3 Depth 2
+	mov	x26, #0                         ; =0x0
+	ldr	x23, [x25, _OBJC_SELECTOR_REFERENCES_.120@PAGEOFF]
+LBB11_3:                                ;   Parent Loop BB11_2 Depth=1
+                                        ; =>  This Inner Loop Header: Depth=2
+	ldr	x8, [sp, #16]
+	ldr	x8, [x8]
+	cmp	x8, x24
+	b.eq	LBB11_5
+; %bb.4:                                ;   in Loop: Header=BB11_3 Depth=2
+	mov	x0, x20
+	bl	_objc_enumerationMutation
+LBB11_5:                                ;   in Loop: Header=BB11_3 Depth=2
+	ldr	x8, [sp, #8]
+	ldr	x2, [x8, x26, lsl #3]
+	mov	x0, x19
+	mov	x1, x23
+	bl	_objc_msgSend
+	add	x26, x26, #1
+	subs	x22, x22, #1
+	b.ne	LBB11_3
+; %bb.6:                                ;   in Loop: Header=BB11_2 Depth=1
+	mov	x2, sp
+	add	x3, sp, #72
+	mov	x0, x20
+	mov	x1, x21
+	mov	w4, #16                         ; =0x10
+	bl	_objc_msgSend
+	mov	x22, x0
+	cbnz	x0, LBB11_2
+LBB11_7:
+	mov	x0, x20
+	bl	_objc_release
+	ldur	x8, [x29, #-88]
+Lloh183:
+	adrp	x9, ___stack_chk_guard@GOTPAGE
+Lloh184:
+	ldr	x9, [x9, ___stack_chk_guard@GOTPAGEOFF]
+Lloh185:
+	ldr	x9, [x9]
+	cmp	x9, x8
+	b.ne	LBB11_9
+; %bb.8:
+	ldp	x29, x30, [sp, #288]            ; 16-byte Folded Reload
+	ldp	x20, x19, [sp, #272]            ; 16-byte Folded Reload
+	ldp	x22, x21, [sp, #256]            ; 16-byte Folded Reload
+	ldp	x24, x23, [sp, #240]            ; 16-byte Folded Reload
+	ldp	x26, x25, [sp, #224]            ; 16-byte Folded Reload
+	ldp	x28, x27, [sp, #208]            ; 16-byte Folded Reload
+	add	sp, sp, #304
+	retab
+LBB11_9:
+	bl	___stack_chk_fail
+	.loh AdrpLdr	Lloh181, Lloh182
+	.loh AdrpLdr	Lloh179, Lloh180
+	.loh AdrpLdr	Lloh177, Lloh178
+	.loh AdrpAdrp	Lloh175, Lloh177
+	.loh AdrpLdr	Lloh175, Lloh176
+	.loh AdrpLdrGotLdr	Lloh172, Lloh173, Lloh174
+	.loh AdrpLdrGotLdr	Lloh183, Lloh184, Lloh185
+	.cfi_endproc
+                                        ; -- End function
 	.p2align	2                               ; -- Begin function +[MWSceneHelper stopKeepAliveForBundleID:]
 "+[MWSceneHelper stopKeepAliveForBundleID:]": ; @"\01+[MWSceneHelper stopKeepAliveForBundleID:]"
 	.cfi_startproc
@@ -2287,42 +2423,42 @@ ___destroy_helper_block_e8_32s:         ; @__destroy_helper_block_e8_32s
 	mov	x0, x2
 	bl	_objc_retain
 	mov	x19, x0
-	cbz	x0, LBB11_5
+	cbz	x0, LBB12_5
 ; %bb.1:
 	adrp	x21, __keepAliveTimers@PAGE
 	ldr	x0, [x21, __keepAliveTimers@PAGEOFF]
-	cbz	x0, LBB11_5
+	cbz	x0, LBB12_5
 ; %bb.2:
-Lloh172:
+Lloh186:
 	adrp	x8, _OBJC_SELECTOR_REFERENCES_.55@PAGE
-Lloh173:
+Lloh187:
 	ldr	x1, [x8, _OBJC_SELECTOR_REFERENCES_.55@PAGEOFF]
 	mov	x2, x19
 	bl	_objc_msgSend
 	mov	x29, x29
 	bl	_objc_retainAutoreleasedReturnValue
 	mov	x20, x0
-	cbz	x0, LBB11_4
+	cbz	x0, LBB12_4
 ; %bb.3:
 	mov	x0, x20
 	bl	_dispatch_source_cancel
 	ldr	x0, [x21, __keepAliveTimers@PAGEOFF]
-Lloh174:
-	adrp	x8, _OBJC_SELECTOR_REFERENCES_.128@PAGE
-Lloh175:
-	ldr	x1, [x8, _OBJC_SELECTOR_REFERENCES_.128@PAGEOFF]
+Lloh188:
+	adrp	x8, _OBJC_SELECTOR_REFERENCES_.130@PAGE
+Lloh189:
+	ldr	x1, [x8, _OBJC_SELECTOR_REFERENCES_.130@PAGEOFF]
 	mov	x2, x19
 	bl	_objc_msgSend
 	str	x19, [sp]
-Lloh176:
-	adrp	x0, l__unnamed_cfstring_.131@PAGE
-Lloh177:
-	add	x0, x0, l__unnamed_cfstring_.131@PAGEOFF
+Lloh190:
+	adrp	x0, l__unnamed_cfstring_.133@PAGE
+Lloh191:
+	add	x0, x0, l__unnamed_cfstring_.133@PAGEOFF
 	bl	_rl_log
-LBB11_4:
+LBB12_4:
 	mov	x0, x20
 	bl	_objc_release
-LBB11_5:
+LBB12_5:
 	mov	x0, x19
 	ldp	x29, x30, [sp, #48]             ; 16-byte Folded Reload
 	ldp	x20, x19, [sp, #32]             ; 16-byte Folded Reload
@@ -2334,9 +2470,9 @@ LBB11_5:
 	brk	#0xc471
 Ltmp52:
 	b	_objc_release
-	.loh AdrpLdr	Lloh172, Lloh173
-	.loh AdrpAdd	Lloh176, Lloh177
-	.loh AdrpLdr	Lloh174, Lloh175
+	.loh AdrpLdr	Lloh186, Lloh187
+	.loh AdrpAdd	Lloh190, Lloh191
+	.loh AdrpLdr	Lloh188, Lloh189
 	.cfi_endproc
                                         ; -- End function
 	.section	__TEXT,__cstring,cstring_literals
@@ -2952,24 +3088,33 @@ l__unnamed_cfstring_.126:
 
 	.section	__TEXT,__objc_methname,cstring_literals
 l_OBJC_METH_VAR_NAME_.127:              ; @OBJC_METH_VAR_NAME_.127
-	.asciz	"removeObjectForKey:"
+	.asciz	"copy"
 
 	.section	__DATA,__objc_selrefs,literal_pointers,no_dead_strip
 	.p2align	3, 0x0                          ; @OBJC_SELECTOR_REFERENCES_.128
 _OBJC_SELECTOR_REFERENCES_.128:
 	.quad	l_OBJC_METH_VAR_NAME_.127
 
+	.section	__TEXT,__objc_methname,cstring_literals
+l_OBJC_METH_VAR_NAME_.129:              ; @OBJC_METH_VAR_NAME_.129
+	.asciz	"removeObjectForKey:"
+
+	.section	__DATA,__objc_selrefs,literal_pointers,no_dead_strip
+	.p2align	3, 0x0                          ; @OBJC_SELECTOR_REFERENCES_.130
+_OBJC_SELECTOR_REFERENCES_.130:
+	.quad	l_OBJC_METH_VAR_NAME_.129
+
 	.section	__TEXT,__cstring,cstring_literals
-l_.str.130:                             ; @.str.130
+l_.str.132:                             ; @.str.132
 	.asciz	"[MilkyWayReborn] Keep-alive timer stopped for %@"
 
 	.section	__DATA,__cfstring
-	.p2align	3, 0x0                          ; @_unnamed_cfstring_.131
-l__unnamed_cfstring_.131:
+	.p2align	3, 0x0                          ; @_unnamed_cfstring_.133
+l__unnamed_cfstring_.133:
 	.quad	___CFConstantStringClassReference@AUTH(da,27361,addr)
 	.long	1992                            ; 0x7c8
 	.space	4
-	.quad	l_.str.130
+	.quad	l_.str.132
 	.quad	48                              ; 0x30
 
 	.section	__TEXT,__objc_classname,cstring_literals
@@ -2980,66 +3125,76 @@ l_OBJC_CLASS_NAME_:                     ; @OBJC_CLASS_NAME_
 l_OBJC_METH_VAR_TYPE_:                  ; @OBJC_METH_VAR_TYPE_
 	.asciz	"@16@0:8"
 
-l_OBJC_METH_VAR_TYPE_.132:              ; @OBJC_METH_VAR_TYPE_.132
+l_OBJC_METH_VAR_TYPE_.134:              ; @OBJC_METH_VAR_TYPE_.134
 	.asciz	"@24@0:8@16"
 
-l_OBJC_METH_VAR_TYPE_.133:              ; @OBJC_METH_VAR_TYPE_.133
+l_OBJC_METH_VAR_TYPE_.135:              ; @OBJC_METH_VAR_TYPE_.135
 	.asciz	"@32@0:8@16@24"
 
 	.section	__TEXT,__objc_methname,cstring_literals
-l_OBJC_METH_VAR_NAME_.134:              ; @OBJC_METH_VAR_NAME_.134
+l_OBJC_METH_VAR_NAME_.136:              ; @OBJC_METH_VAR_NAME_.136
 	.asciz	"createLayerHostView:"
 
 	.section	__TEXT,__objc_methtype,cstring_literals
-l_OBJC_METH_VAR_TYPE_.135:              ; @OBJC_METH_VAR_TYPE_.135
+l_OBJC_METH_VAR_TYPE_.137:              ; @OBJC_METH_VAR_TYPE_.137
 	.asciz	"v28@0:8@16B24"
 
 	.section	__TEXT,__objc_methname,cstring_literals
-l_OBJC_METH_VAR_NAME_.136:              ; @OBJC_METH_VAR_NAME_.136
+l_OBJC_METH_VAR_NAME_.138:              ; @OBJC_METH_VAR_NAME_.138
 	.asciz	"wakeUpScene:"
 
 	.section	__TEXT,__objc_methtype,cstring_literals
-l_OBJC_METH_VAR_TYPE_.137:              ; @OBJC_METH_VAR_TYPE_.137
+l_OBJC_METH_VAR_TYPE_.139:              ; @OBJC_METH_VAR_TYPE_.139
 	.asciz	"v24@0:8@16"
 
 	.section	__TEXT,__objc_methname,cstring_literals
-l_OBJC_METH_VAR_NAME_.138:              ; @OBJC_METH_VAR_NAME_.138
+l_OBJC_METH_VAR_NAME_.140:              ; @OBJC_METH_VAR_NAME_.140
 	.asciz	"sleepScene:"
 
-l_OBJC_METH_VAR_NAME_.139:              ; @OBJC_METH_VAR_NAME_.139
+l_OBJC_METH_VAR_NAME_.141:              ; @OBJC_METH_VAR_NAME_.141
 	.asciz	"startKeepAliveForBundleID:"
+
+l_OBJC_METH_VAR_NAME_.142:              ; @OBJC_METH_VAR_NAME_.142
+	.asciz	"stopAllKeepAlive"
+
+	.section	__TEXT,__objc_methtype,cstring_literals
+l_OBJC_METH_VAR_TYPE_.143:              ; @OBJC_METH_VAR_TYPE_.143
+	.asciz	"v16@0:8"
 
 	.section	__DATA,__objc_const
 	.p2align	3, 0x0                          ; @"_OBJC_$_CLASS_METHODS_MWSceneHelper"
 __OBJC_$_CLASS_METHODS_MWSceneHelper:
 	.long	24                              ; 0x18
-	.long	9                               ; 0x9
+	.long	10                              ; 0xa
 	.quad	l_OBJC_METH_VAR_NAME_.8
 	.quad	l_OBJC_METH_VAR_TYPE_
 	.quad	"+[MWSceneHelper _sceneManager]"@AUTH(ia,0,addr)
 	.quad	l_OBJC_METH_VAR_NAME_.74
-	.quad	l_OBJC_METH_VAR_TYPE_.132
+	.quad	l_OBJC_METH_VAR_TYPE_.134
 	.quad	"+[MWSceneHelper getFBScene:]"@AUTH(ia,0,addr)
 	.quad	l_OBJC_METH_VAR_NAME_.20
-	.quad	l_OBJC_METH_VAR_TYPE_.133
+	.quad	l_OBJC_METH_VAR_TYPE_.135
 	.quad	"+[MWSceneHelper _findScene:inDict:]"@AUTH(ia,0,addr)
-	.quad	l_OBJC_METH_VAR_NAME_.134
-	.quad	l_OBJC_METH_VAR_TYPE_.132
+	.quad	l_OBJC_METH_VAR_NAME_.136
+	.quad	l_OBJC_METH_VAR_TYPE_.134
 	.quad	"+[MWSceneHelper createLayerHostView:]"@AUTH(ia,0,addr)
 	.quad	l_OBJC_METH_VAR_NAME_.116
-	.quad	l_OBJC_METH_VAR_TYPE_.135
+	.quad	l_OBJC_METH_VAR_TYPE_.137
 	.quad	"+[MWSceneHelper setSceneForeground:foreground:]"@AUTH(ia,0,addr)
-	.quad	l_OBJC_METH_VAR_NAME_.136
-	.quad	l_OBJC_METH_VAR_TYPE_.137
-	.quad	"+[MWSceneHelper wakeUpScene:]"@AUTH(ia,0,addr)
 	.quad	l_OBJC_METH_VAR_NAME_.138
-	.quad	l_OBJC_METH_VAR_TYPE_.137
+	.quad	l_OBJC_METH_VAR_TYPE_.139
+	.quad	"+[MWSceneHelper wakeUpScene:]"@AUTH(ia,0,addr)
+	.quad	l_OBJC_METH_VAR_NAME_.140
+	.quad	l_OBJC_METH_VAR_TYPE_.139
 	.quad	"+[MWSceneHelper sleepScene:]"@AUTH(ia,0,addr)
-	.quad	l_OBJC_METH_VAR_NAME_.139
-	.quad	l_OBJC_METH_VAR_TYPE_.137
+	.quad	l_OBJC_METH_VAR_NAME_.141
+	.quad	l_OBJC_METH_VAR_TYPE_.139
 	.quad	"+[MWSceneHelper startKeepAliveForBundleID:]"@AUTH(ia,0,addr)
+	.quad	l_OBJC_METH_VAR_NAME_.142
+	.quad	l_OBJC_METH_VAR_TYPE_.143
+	.quad	"+[MWSceneHelper stopAllKeepAlive]"@AUTH(ia,0,addr)
 	.quad	l_OBJC_METH_VAR_NAME_.119
-	.quad	l_OBJC_METH_VAR_TYPE_.137
+	.quad	l_OBJC_METH_VAR_TYPE_.139
 	.quad	"+[MWSceneHelper stopKeepAliveForBundleID:]"@AUTH(ia,0,addr)
 
 	.p2align	3, 0x0                          ; @"_OBJC_METACLASS_RO_$_MWSceneHelper"

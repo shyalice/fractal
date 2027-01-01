@@ -212,6 +212,16 @@ static void update_next(NSArray<NSDictionary *> *left, NSString *first, void (^d
 void sources_update_all(void (^done)(NSString *error)) { update_next(sources_updates(), nil, done); }
 static NSMutableOrderedSet<NSString *> *waiting(void) { static NSMutableOrderedSet *s; static dispatch_once_t once; dispatch_once(&once, ^{ s = [NSMutableOrderedSet orderedSet]; }); return s; }
 NSArray<NSString *> *sources_waiting(void) { NSMutableOrderedSet *w = waiting(); @synchronized (w) { return [w.array copy]; } }
+void sources_did_activate(NSString *identifier, NSString *script) {
+    if (![sources_installed_package(identifier)[@"script"] isEqualToString:script]) return;
+    NSMutableOrderedSet *w = waiting();
+    BOOL removed;
+    @synchronized (w) {
+        removed = [w containsObject:identifier];
+        [w removeObject:identifier];
+    }
+    if (removed) changed();
+}
 void sources_install(NSDictionary *package, void (^done)(NSString *error)) {
     NSString *identifier = text(package[@"id"]); void (^finish)(NSString *) = ^(NSString *error) { changed(); dispatch_async(dispatch_get_main_queue(), ^{ if (done) done(error); }); };
     if (!valid_id(identifier)) { finish(T(@"The package has no usable identifier.")); return; }

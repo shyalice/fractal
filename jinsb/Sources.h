@@ -31,6 +31,7 @@ NSString *sources_words(NSDictionary *package);                     // what a se
 NSArray<NSDictionary *> *sources_updates(void);                     // newer versions of installed packages, each from the source it was installed from
 void sources_update_all(void (^done)(NSString *error));             // one after the other; error: the first one
 NSArray<NSString *> *sources_waiting(void);                         // identifiers of tweaks that were updated while their old version runs
+void sources_did_activate(NSString *identifier, NSString *script);
 NSComparisonResult sources_compare_versions(NSString *a, NSString *b);
 void sources_icon(NSDictionary *item, void (^done)(UIImage *image));           // of a source or a package; on the main queue
 NSArray<NSDictionary *> *sources_prefs_schema(NSString *identifier);            // rows as Prefs.h wants them

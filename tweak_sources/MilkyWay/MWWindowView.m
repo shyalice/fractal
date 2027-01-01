@@ -532,18 +532,18 @@
             [self.processAssertion invalidate];
         self.processAssertion = nil;
     }
-    // Note: static assertion dict cleaned up by Tweak.x _didExitWithContext hook
 
     mw_keyboard_detach(self.bundleIdentifier);
 
     // Stop keep-alive timer
     [MWSceneHelper stopKeepAliveForBundleID:self.bundleIdentifier];
 
+    MWBackgrounderManager *mgr = [MWBackgrounderManager sharedInstance];
+    [mgr setForeground:self.bundleIdentifier enabled:NO];
+    [mgr setForegroundSceneID:self.bundleIdentifier enabled:NO];
     NSString *sceneID = [self.scene identifier];
-    if (sceneID) {
-        [[MWBackgrounderManager sharedInstance] setForegroundSceneID:sceneID enabled:NO];
-        [MWSceneHelper sleepScene:self.bundleIdentifier];
-    }
+    if (sceneID) [mgr setForegroundSceneID:sceneID enabled:NO];
+    [MWSceneHelper sleepScene:self.bundleIdentifier];
     [MWPassthroughWindow removeWindowedId:self.bundleIdentifier];
 
     // Invalidate the container to prevent dealloc crash
@@ -556,6 +556,7 @@
 
     [self.contentView removeFromSuperview];
     [self removeFromSuperview];
+    mw_windowDidClose(self.bundleIdentifier);
 }
 
 #pragma mark - Min Button (matches original animation blocks)

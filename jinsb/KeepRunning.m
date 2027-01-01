@@ -148,7 +148,7 @@ static BOOL is_protected(id handle, SEL sel) {       // (hooks run one at a time
     static struct { uint64_t card; double at; __unsafe_unretained NSString *app; } seen[8]; static int turn; static NSMutableSet<NSString *> *names;      // whose card it is, for two seconds: the switcher may ask often while it moves
     @try { uint64_t card = rl_as_proxy(handle).remote; double now = CFAbsoluteTimeGetCurrent(); NSString *b = nil; for (int i = 0; i < 8; i++) if (seen[i].card == card && now - seen[i].at < 2) b = seen[i].app;
         if (!b && (b = [[handle application] bundleIdentifier])) { if (!names) names = [NSMutableSet set]; NSString *own = [names member:b]; if (!own) { own = [b copy]; [names addObject:own]; } b = own; seen[turn].card = card; seen[turn].at = now; seen[turn].app = own; turn = (turn + 1) % 8; }
-        if (b && keep_is_on(kKeepRunning) && [b isEqualToString:NSBundle.mainBundle.bundleIdentifier]) return YES;
+        if (b && !g_stop_requested && keep_is_on(kKeepRunning) && [b isEqualToString:NSBundle.mainBundle.bundleIdentifier]) return YES;
         if (b && keep_is_on(kKeepApps) && app_is_running_tweaks(b)) return YES;
     } @catch (id e) { rl_log(@"[KEEP] a card of the app switcher: %@", e); }
     return orig_protected ? orig_protected(handle, sel) : NO;
@@ -213,6 +213,10 @@ void keep_stopping(void) {
     if (keep_is_on(kKeepRunning)) record(^(keep_record *r) { r->wanted = 0; });
     if (atomic_exchange(&g_kept, NO)) {
         for (NSString *name in @[kHold, kCheck, kSoon]) forget(name);
+    }
+    if (g_rl_ready && inj_target_alive()) {
+        void (^clear)(void) = ^{ if (g_stop_requested && inj_target_alive()) rl_gone_clear(); };
+        if (rl_on_tweak_thread()) clear(); else dispatch_async(rl_tweak_queue(), clear);
     }
 }
 void keep_still_here(void) { if (keep_is_on(kKeepRunning) && g_kept && running()) { record(NULL); if (!g_rec.wanted) record(^(keep_record *r) { r->wanted = 1; }); } }

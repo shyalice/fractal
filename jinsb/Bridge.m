@@ -18,6 +18,7 @@
 #include <sys/sysctl.h>
 #import "Bridge.h"
 #import "Script.h"
+#import "Resident.h"
 #import <UIKit/UIKit.h>
 #import "Inject.h"
 #include "RLLocalClasses.h"
@@ -40,7 +41,7 @@ void rl_log(NSString *f, ...) { va_list ap; va_start(ap, f); NSString *s = [[NSS
 extern const void *_dyld_get_shared_cache_range(size_t *length);
 int g_rl_ready;
 
-enum { F_META = 1, F_NOOWN = 2, F_CLASS = 4, F_SHADOW = 8, F_WEAK = 16, F_KEPT = 32, F_BORN = 64 };      // F_BORN: a tweak object made (or initialized) during this run of the app
+enum { F_META = 1, F_NOOWN = 2, F_CLASS = 4, F_SHADOW = 8, F_BORN = 64 };      // F_BORN: a tweak object made (or initialized) during this run of the app
 @interface RLProxy () { @public uint64_t _r, _rcls; NSString *_cname; uint32_t _flags; __unsafe_unretained Class _cls; NSUInteger _hash; BOOL _hashed; NSMutableDictionary *_assoc; }
 + (instancetype)rl_rawAlloc;
 @end
@@ -51,9 +52,69 @@ enum { F_META = 1, F_NOOWN = 2, F_CLASS = 4, F_SHADOW = 8, F_WEAK = 16, F_KEPT =
 // ---------------- raw calls ----------------
 // Releases of remote objects are collected and sent in the unused slots of later pump turns on SpringBoard's main
 // queue: for SpringBoard that is like an autorelease pool that drains between two of its own activities.
-static os_unfair_lock g_rellock = OS_UNFAIR_LOCK_INIT; static uint64_t g_rel[8192]; static int g_nrel;
-void rl_release_later(uint64_t r) { if (!r || (r >> 63)) return; os_unfair_lock_lock(&g_rellock); if (g_nrel < 8192) g_rel[g_nrel++] = r; os_unfair_lock_unlock(&g_rellock); }
-static int rel_take(uint64_t *o, int max) { os_unfair_lock_lock(&g_rellock); int n = g_nrel < max ? g_nrel : max; for (int i = 0; i < n; i++) o[i] = g_rel[--g_nrel]; os_unfair_lock_unlock(&g_rellock); return n; }
+static os_unfair_lock g_rellock = OS_UNFAIR_LOCK_INIT;
+static uint64_t *g_rel;
+static size_t g_relcap, g_relhead, g_nrel;
+static BOOL g_relScheduled;
+static void drain_releases(void);
+
+void rl_release_later(uint64_t r) {
+    if (!r || (r >> 63)) return;
+    BOOL schedule = NO;
+    os_unfair_lock_lock(&g_rellock);
+    if (g_nrel == g_relcap) {
+        size_t cap = g_relcap ? g_relcap * 2 : 8192;
+        uint64_t *larger = malloc(cap * sizeof(*larger));
+        if (larger) {
+            for (size_t i = 0; i < g_nrel; i++) larger[i] = g_rel[(g_relhead + i) % g_relcap];
+            free(g_rel); g_rel = larger; g_relcap = cap; g_relhead = 0;
+        }
+    }
+    if (g_nrel < g_relcap) {
+        g_rel[(g_relhead + g_nrel) % g_relcap] = r;
+        g_nrel++;
+    }
+    if (!g_relScheduled && g_nrel && g_rl_ready && !g_inj_local) { g_relScheduled = YES; schedule = YES; }
+    os_unfair_lock_unlock(&g_rellock);
+    if (schedule) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC), rl_tweak_queue(), ^{ drain_releases(); });
+}
+static int rel_take(uint64_t *o, int max) {
+    os_unfair_lock_lock(&g_rellock);
+    int n = (int)MIN(g_nrel, (size_t)max);
+    for (int i = 0; i < n; i++) {
+        o[i] = g_rel[g_relhead];
+        g_relhead = (g_relhead + 1) % g_relcap;
+    }
+    g_nrel -= n;
+    os_unfair_lock_unlock(&g_rellock);
+    return n;
+}
+static void drain_releases(void) {
+    if (g_rl_ready && inj_target_alive()) {
+        Pump *p = &g_pumpA;
+        uint64_t fn = pump_fn("objc_release"), rel[PUMP_K];
+        // Spread deferred destruction over several run-loop turns, even after a long sleep.
+        for (int turn = 0; turn < 4; turn++) {
+            pump_begin(p);
+            int n = rel_take(rel, PUMP_K);
+            for (int i = 0; i < n; i++) {
+                uint64_t *f = pump_frame(p, i);
+                memset(f, 0, PUMP_FRAME); f[0] = rel[i];
+                pump_set(p, i, fn, -1, PUMP_FRAME);
+            }
+            int error = n ? pump_run(p, n, 30000) : 0;
+            pump_end(p);
+            if (!n || error) break;
+        }
+    } else {
+        os_unfair_lock_lock(&g_rellock); g_relhead = g_nrel = 0; os_unfair_lock_unlock(&g_rellock);
+    }
+    os_unfair_lock_lock(&g_rellock);
+    BOOL again = g_nrel != 0;
+    g_relScheduled = again;
+    os_unfair_lock_unlock(&g_rellock);
+    if (again) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC), rl_tweak_queue(), ^{ drain_releases(); });
+}
 
 extern void rl_local_invoke(void *fn, void *retbuf, void *frame, uint64_t size);
 int rl_raw(uint64_t fn, const void *frame, uint32_t flen, void *ret, int retain) { return rl_raw2(fn, frame, flen, ret, retain, NULL, NULL, 0); }
@@ -69,16 +130,19 @@ int rl_raw2(uint64_t fn, const void *frame, uint32_t flen, void *ret, int retain
         for (int i = 0; i < ncells; i++) if (*(uint64_t *)lcells[i]) { uint8_t f2[RL_FRAME] = {0}, r2[RL_FRAME]; RL_X(f2, 0) = *(uint64_t *)lcells[i]; rl_parked_call(pump_fn("objc_retain"), f2, RL_FRAME, r2); }
         return 0;
     }
-    uint64_t rel[PUMP_K], relfn = pump_fn("objc_release"), retfn = pump_fn("objc_retain"); Pump *p = &g_pumpA; int e = 0;
-    for (int first = 1;; first = 0) {       // one turn for the call (plus up to 3 pending releases); more turns while many releases wait
-        pump_begin(p); int k = 0;
-        if (first) { memcpy(pump_frame(p, 0), frame, flen); pump_set(p, k++, fn, -1, flen); if (retain) pump_set(p, k++, retfn, 0, RL_FRAME);
-            for (int i = 0; i < ncells && k < PUMP_K; i++) pump_set_at(p, k++, retfn, cells[i]); }      // objc_retain(*cell): the cell is the register frame
-        int nr = rel_take(rel, PUMP_K - k);
-        for (int i = 0; i < nr; i++) { uint64_t *f = pump_frame(p, k); memset(f, 0, PUMP_FRAME); f[0] = rel[i]; pump_set(p, k++, relfn, -1, PUMP_FRAME); }
-        int e2 = k ? pump_run(p, k, 30000) : 0; if (first) { e = e2; if (!e) memcpy(ret, pump_ret(p, 0), RL_FRAME); }
-        pump_end(p); if (e2 || g_nrel < 64) break;
+    uint64_t rel[PUMP_K], relfn = pump_fn("objc_release"), retfn = pump_fn("objc_retain"); Pump *p = &g_pumpA;
+    // Use spare slots, and let the paced drain handle the remainder instead of blocking the caller behind a backlog.
+    pump_begin(p); int k = 0;
+    memcpy(pump_frame(p, 0), frame, flen); pump_set(p, k++, fn, -1, flen);
+    if (retain) pump_set(p, k++, retfn, 0, RL_FRAME);
+    for (int i = 0; i < ncells && k < PUMP_K; i++) pump_set_at(p, k++, retfn, cells[i]);
+    int nr = rel_take(rel, PUMP_K - k);
+    for (int i = 0; i < nr; i++) {
+        uint64_t *f = pump_frame(p, k); memset(f, 0, PUMP_FRAME); f[0] = rel[i];
+        pump_set(p, k++, relfn, -1, PUMP_FRAME);
     }
+    int e = pump_run(p, k, 30000); if (!e) memcpy(ret, pump_ret(p, 0), RL_FRAME);
+    pump_end(p);
     return e;
 }
 static uint64_t callv(uint64_t fn, int retain, int n, va_list ap, uint64_t a0, uint64_t a1, int skip) {
@@ -472,6 +536,7 @@ void rl_call_from_local(const rl_layout *L, int first, uint64_t fn, uint64_t x0,
         uint64_t stret_t = 0; void *stret_l = NULL; if (s->kind == RL_INDIRECT) { stret_l = rl_scratch(s->size, &stret_t); RL_X(f, 8) = stret_t; }
         e = rl_raw_conv(fn, f, rr, isobj && !fam, &cv);          // a +0 result is retained in the same turn; the alloc / init families return +1 anyway
         if (e) rl_log(@"[BRIDGE] call %s failed", what);
+        else if (first == 2 && (!strcmp(what, "setHidden:") || !strcmp(what, "setEnabled:"))) rl_deadman_note_state(x0, what, RL_X(f, 2));
         else if (isobj) { rv = RL_X(rr, 0); if (rv && !(fam == 2 && rv == x0)) result = s->sub == '?' ? rl_block_import(rv, 1) : rl_import(rv, 0, 1); }
         else if (s->kind == RL_INT && s->type == '#') RL_X(ret, 0) = (uint64_t)(__bridge void *)rl_local_class(RL_X(rr, 0));
         else if (s->kind == RL_INT && s->type == ':') RL_X(ret, 0) = (uint64_t)(void *)rl_local_sel(RL_X(rr, 0));
@@ -555,9 +620,6 @@ static void forward(NSInvocation *inv, id receiver, uint64_t r, uint64_t rcls, u
     else if (L->ret.kind == RL_INDIRECT) [inv setReturnValue:sret.mutableBytes];
 }
 
-static ptrdiff_t g_flags_off; static IMP g_np_release, g_np_allows;
-static BOOL proxy_allows_weak(void *p, SEL c) { *(uint32_t *)((char *)p + g_flags_off) |= F_WEAK; return ((BOOL (*)(void *, SEL))g_np_allows)(p, c); }
-static void proxy_release(void *p, SEL c) { uint32_t *fl = (uint32_t *)((char *)p + g_flags_off); if ((*fl & (F_WEAK | F_KEPT | F_CLASS)) == F_WEAK) { *fl |= F_KEPT; return; } ((void (*)(void *, SEL))g_np_release)(p, c); }
 typedef id (*alloc_fn)(Class, SEL, void *) __attribute__((ns_returns_retained));
 static id np_alloc(Class c) __attribute__((ns_returns_retained));
 static id np_alloc(Class c) { static IMP imp; SEL s = sel_registerName("allocWithZone:"); if (!imp) imp = method_getImplementation(class_getClassMethod(NSProxy.class, s)); return ((alloc_fn)imp)(c, s, NULL); }     // +[NSProxy allocWithZone:]
@@ -571,16 +633,8 @@ static id np_alloc(Class c) { static IMP imp; SEL s = sel_registerName("allocWit
     caches(); __block RLProxy *p; LOCKED(p = g_clsproxies[name]; if (!p) { p = [RLProxy rl_rawAlloc]; p->_cname = [name copy]; p->_flags = F_CLASS | F_NOOWN; g_clsproxies[name] = p; }); return p;
 }
 - (void)dealloc { if (_r && !(_flags & (F_NOOWN | F_CLASS))) rl_release_later(_r); }
-// A weak reference to a proxy (a weak table of views, a __weak variable) means "that object of SpringBoard": such a
-// proxy stays for good, with its object. The runtime asks -allowsWeakReference when a weak reference is made (inside
-// its own lock: only a flag is set there); the next -release is then swallowed, which leaves one reference for ever.
-+ (void)initialize {
-    if (self != RLProxy.class) return; SEL rel = sel_registerName("release"), allows = sel_registerName("allowsWeakReference");
-    g_flags_off = ivar_getOffset(class_getInstanceVariable(self, "_flags"));
-    if (!class_respondsToSelector(NSProxy.class, rel) || !class_respondsToSelector(NSProxy.class, allows)) return;
-    g_np_release = class_getMethodImplementation(NSProxy.class, rel); g_np_allows = class_getMethodImplementation(NSProxy.class, allows);
-    class_addMethod(self, allows, (IMP)proxy_allows_weak, "B@:"); class_addMethod(self, rel, (IMP)proxy_release, "Vv@:");
-}
+// Use normal Objective-C weak references. The bridge's bounded recent-proxy cache keeps frequently used
+// objects warm; an unreferenced proxy can be destroyed and return its remote retain.
 - (NSString *)className { return _cname; }
 - (uint64_t)remote {
     if (!_r && _cname && g_rl_ready) { _r = rl_class(_cname.UTF8String); if (!_r) rl_log(@"[BRIDGE] class %@ does not exist in SpringBoard", _cname); else LOCKED(if (!g_clsbyptr[@(_r)]) g_clsbyptr[@(_r)] = self); }
@@ -648,6 +702,7 @@ int rl_start(void) {
     if (!g_inj_ready) return -1; caches(); twins_load();
     static pthread_t t; if (g_inj_excname) pthread_create(&t, NULL, rl_hook_thread_main, NULL);        // (the keyboard: calls, no hooks)
     g_rl_ready = 1;
+    if (!rl_resident_check_engine()) return -2;
 #ifdef RL_APP_ENGINE        // only scripts run in an app; the compiled tweaks are SpringBoard's
     rl_hooks_install_pending(); script_adopt();
 #else

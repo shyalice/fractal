@@ -80,6 +80,7 @@
 #define rl_block_import ae1_rl_block_import
 #define rl_block_local ae1_rl_block_local
 #define rl_block_unuse ae1_rl_block_unuse
+#define rl_builtin_tweaks_can_resume ae1_rl_builtin_tweaks_can_resume
 #define rl_c ae1_rl_c
 #define rl_call_from_local ae1_rl_call_from_local
 #define rl_class ae1_rl_class
@@ -97,6 +98,7 @@
 #define rl_deadman_cancel ae1_rl_deadman_cancel
 #define rl_deadman_message ae1_rl_deadman_message
 #define rl_deadman_message_owned ae1_rl_deadman_message_owned
+#define rl_deadman_note_state ae1_rl_deadman_note_state
 #define rl_deadman_remove_owner ae1_rl_deadman_remove_owner
 #define rl_device_fits ae1_rl_device_fits
 #define rl_device_is_duo ae1_rl_device_is_duo
@@ -116,6 +118,7 @@
 #define rl_hook_filter ae1_rl_hook_filter
 #define rl_hook_generic ae1_rl_hook_generic
 #define rl_hook_orig ae1_rl_hook_orig
+#define rl_hook_owner_scope ae1_rl_hook_owner_scope
 #define rl_hook_set_entry_owner ae1_rl_hook_set_entry_owner
 #define rl_hook_stats ae1_rl_hook_stats
 #define rl_hook_thread_main ae1_rl_hook_thread_main
@@ -123,6 +126,7 @@
 #define rl_hooks_install_pending ae1_rl_hooks_install_pending
 #define rl_hooks_remove_all ae1_rl_hooks_remove_all
 #define rl_hooks_remove_owner ae1_rl_hooks_remove_owner
+#define rl_hooks_set_owner_active ae1_rl_hooks_set_owner_active
 #define rl_hooks_wait_quiet ae1_rl_hooks_wait_quiet
 #define rl_import ae1_rl_import
 #define rl_is_local_class_name ae1_rl_is_local_class_name
@@ -150,6 +154,7 @@
 #define rl_method_copyReturnType ae1_rl_method_copyReturnType
 #define rl_method_getNumberOfArguments ae1_rl_method_getNumberOfArguments
 #define rl_method_getTypeEncoding ae1_rl_method_getTypeEncoding
+#define rl_native_lifecycle ae1_rl_native_lifecycle
 #define rl_objc_allocateClassPair ae1_rl_objc_allocateClassPair
 #define rl_objc_getAssociatedObject ae1_rl_objc_getAssociatedObject
 #define rl_objc_registerClassPair ae1_rl_objc_registerClassPair
@@ -162,6 +167,7 @@
 #define rl_orig_c ae1_rl_orig_c
 #define rl_parked ae1_rl_parked
 #define rl_parked_call ae1_rl_parked_call
+#define rl_pause_builtin_tweaks ae1_rl_pause_builtin_tweaks
 #define rl_poke_views ae1_rl_poke_views
 #define rl_protect ae1_rl_protect
 #define rl_raw ae1_rl_raw
@@ -175,13 +181,16 @@
 #define rl_remote_class_is_tweak ae1_rl_remote_class_is_tweak
 #define rl_resident_adopt ae1_rl_resident_adopt
 #define rl_resident_builtin ae1_rl_resident_builtin
+#define rl_resident_check_engine ae1_rl_resident_check_engine
 #define rl_resident_eval ae1_rl_resident_eval
 #define rl_resident_has ae1_rl_resident_has
+#define rl_resident_incompatible ae1_rl_resident_incompatible
 #define rl_resident_is_active ae1_rl_resident_is_active
 #define rl_resident_set_active ae1_rl_resident_set_active
 #define rl_resident_start ae1_rl_resident_start
 #define rl_resident_stop ae1_rl_resident_stop
 #define rl_resident_wanted ae1_rl_resident_wanted
+#define rl_resume_builtin_tweaks ae1_rl_resume_builtin_tweaks
 #define rl_scratch ae1_rl_scratch
 #define rl_screenshot ae1_rl_screenshot
 #define rl_screenshot_display ae1_rl_screenshot_display
@@ -192,6 +201,7 @@
 #define rl_slot ae1_rl_slot
 #define rl_start ae1_rl_start
 #define rl_stop_keepalive ae1_rl_stop_keepalive
+#define rl_stop_native_work ae1_rl_stop_native_work
 #define rl_string ae1_rl_string
 #define rl_test_dump ae1_rl_test_dump
 #define rl_test_freeze ae1_rl_test_freeze
@@ -208,13 +218,16 @@
 #define rl_twin_remote ae1_rl_twin_remote
 #define rl_when_app_gone ae1_rl_when_app_gone
 #define script_adopt ae1_script_adopt
+#define script_can_resume ae1_script_can_resume
+#define script_deactivate_all ae1_script_deactivate_all
 #define script_eval ae1_script_eval
 #define script_is_loaded ae1_script_is_loaded
 #define script_is_running ae1_script_is_running
 #define script_kill_all ae1_script_kill_all
 #define script_reload_all ae1_script_reload_all
+#define script_resume_all ae1_script_resume_all
+#define script_runtime_stopped ae1_script_runtime_stopped
 #define script_set_active ae1_script_set_active
 #define script_set_runtime_stopped ae1_script_set_runtime_stopped
-#define script_deactivate_all ae1_script_deactivate_all
 #define script_start ae1_script_start
 #define script_start_all ae1_script_start_all

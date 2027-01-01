@@ -6,6 +6,8 @@
 @interface MWPassthroughWindow : UIWindow
 
 @property (nonatomic) NSInteger initOrientation;
+@property (nonatomic) BOOL trackingOrientation;
+- (void)setOrientationTracking:(BOOL)enabled;
 
 + (instancetype)sharedInstance;
 + (void)setSharedInstance:(MWPassthroughWindow *)instance;

@@ -80,7 +80,7 @@ static NSDictionary<NSString *, NSArray<NSDictionary *> *> *Schema(void) {
             CH(@"allow", @"When iOS asks to allow the paste", @"Show the question", @"Show the question", @"Always allow", @"Never allow"),
             CH(@"open", @"Opens with a swipe up", @"On the keyboard", @"On the keyboard", @"At the right edge", @"At the left edge", @"Off"),
             SL(@"items", @"Entries kept", 100, 20, 300, 10),
-            NOTE(@"A long swipe up that starts on the keyboard opens the list over any app, or give the Action button \"ClipLog\". Tap an entry to copy it again; swipe it for favourites and delete. Everything copied is kept, passwords too, unless the app marks them. The list stays on this device, in jinsb's folder."),
+            NOTE(@"Swipe up on the keyboard, or start within 42 points of the selected screen edge below the upper third and swipe straight up. You can also give the Action button \"ClipLog\". Tap an entry to copy it again; swipe it for favourites and delete. Everything copied is kept, passwords too, unless the app marks them. The list stays on this device, in jinsb's folder."),
         ],
         @"Themes": @[
             row(@"theme", @"Theme", PrefChoice, @"None", @{ @"options": theme_options() }),

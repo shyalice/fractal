@@ -11,6 +11,33 @@
 
 // Static retention for RBSAssertions — prevents ARC from releasing them
 static NSMutableDictionary *_activeAssertions = nil;
+static BOOL mwEnabled = YES;
+static NSUInteger mwGeneration;
+static char mwSceneOwner;
+static NSMutableArray<UILongPressGestureRecognizer *> *mwGestures;
+static NSMutableDictionary<NSString *, dispatch_source_t> *mwLaunchTimers;
+static void mw_installSceneHooks(void);
+static void mw_setupPassthroughWindowIfNeeded(void);
+
+static BOOL mw_hasManagedScenes(void) {
+    MWBackgrounderManager *mgr = [MWBackgrounderManager sharedInstance];
+    return mwEnabled && (mgr.foregroundBundleIDs.count || mgr.foregroundSceneIDs.count);
+}
+static void mw_attachLongPress(UIView *view) {
+    if (!mwEnabled || !view || objc_getAssociatedObject(view, "mw_gr")) return;
+    if (![view respondsToSelector:@selector(mw_longPressAction:)]) return;
+    UILongPressGestureRecognizer *gesture = [[UILongPressGestureRecognizer alloc]
+        initWithTarget:view action:@selector(mw_longPressAction:)];
+    [view addGestureRecognizer:gesture];
+    objc_setAssociatedObject(view, "mw_gr", gesture, OBJC_ASSOCIATION_RETAIN);
+    if (!mwGestures) mwGestures = [NSMutableArray array];
+    // Detached switcher views should not leave a growing list of recognizers.
+    if (mwGestures.count >= 64) {
+        for (UILongPressGestureRecognizer *old in [mwGestures copy])
+            if (!old.view) [mwGestures removeObject:old];
+    }
+    [mwGestures addObject:gesture];
+}
 
 // Helper: find appLayout by walking superview chain
 static id mw_findAppLayout(UIView *view) {
@@ -137,16 +164,35 @@ static void mw_followContentOrientation(void) {
 }
 static dispatch_source_t mw_displayTimer = nil;
 static void mw_startFollowingDisplay(void) {
-    if (mw_displayTimer || ![MWPassthroughWindow followsSceneRotation]) return;
+    if (!mw_hasManagedScenes() || mw_displayTimer || ![MWPassthroughWindow followsSceneRotation]) return;
     mw_displayTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
     dispatch_source_set_timer(mw_displayTimer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC, NSEC_PER_SEC / 5);
-    dispatch_source_set_event_handler(mw_displayTimer, ^{ @try { mw_followActiveDisplay(); mw_followContentOrientation(); } @catch (__unused NSException *e) {} });
+    dispatch_source_set_event_handler(mw_displayTimer, ^{ if (!mw_hasManagedScenes()) return; @try { mw_followActiveDisplay(); mw_followContentOrientation(); } @catch (__unused NSException *e) {} });
     dispatch_resume(mw_displayTimer);
+}
+
+static void mw_stopFollowingDisplay(void) {
+    if (mw_displayTimer) { dispatch_source_cancel(mw_displayTimer); mw_displayTimer = nil; }
+}
+
+void mw_windowDidClose(NSString *bundleID) {
+    id assertion = _activeAssertions[bundleID];
+    if (assertion && [assertion respondsToSelector:@selector(invalidate)]) [assertion invalidate];
+    [_activeAssertions removeObjectForKey:bundleID];
+    if (!mw_hasManagedScenes()) {
+        if (!mwLaunchTimers.count) rl_hooks_set_owner_active(&mwSceneOwner, NO);
+        mw_stopFollowingDisplay();
+        [[MWPassthroughWindow sharedInstance] setOrientationTracking:NO];
+        [MWPassthroughWindow sharedInstance].hidden = YES;
+    }
 }
 
 // Helper: create a windowed view from a bundle ID
 void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
-    if (!bundleID) return;
+    if (!mwEnabled || !bundleID || [[MWBackgrounderManager sharedInstance] isForeground:bundleID]) return;
+    mw_installSceneHooks();
+    mw_setupPassthroughWindowIfNeeded();
+    NSUInteger generation = mwGeneration;
     MW_LOG(@"Creating window for %@ (scene: %@)", bundleID, sceneID);
 
     [[MWBackgrounderManager sharedInstance] setForegroundSceneID:(sceneID ?: bundleID) enabled:YES];
@@ -156,11 +202,18 @@ void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
     MWPassthroughWindow *hostWindow = [MWPassthroughWindow sharedInstance];
     if (!hostWindow) {
         MW_LOG(@"ERROR: No host window");
+        [[MWBackgrounderManager sharedInstance] setForeground:bundleID enabled:NO];
+        [[MWBackgrounderManager sharedInstance] setForegroundSceneID:(sceneID ?: bundleID) enabled:NO];
+        [MWSceneHelper sleepScene:bundleID];
         return;
     }
+    hostWindow.hidden = NO;
+    [hostWindow setOrientationTracking:YES];
     mw_followActiveDisplay();
+    mw_startFollowingDisplay();
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (!mwEnabled || generation != mwGeneration) return;
         FBScene *scene = [MWSceneHelper getFBScene:bundleID];
         MW_LOG(@"Scene lookup result: %@", scene);
         if (!scene && sceneID) {
@@ -169,6 +222,10 @@ void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
         }
         if (!scene) {
             MW_LOG(@"ERROR: Could not find FBScene for %@", bundleID);
+            [[MWBackgrounderManager sharedInstance] setForeground:bundleID enabled:NO];
+            [[MWBackgrounderManager sharedInstance] setForegroundSceneID:(sceneID ?: bundleID) enabled:NO];
+            [MWSceneHelper sleepScene:bundleID];
+            mw_windowDidClose(bundleID);
             return;
         }
 
@@ -205,6 +262,10 @@ void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
         }
         if (!contentView) {
             MW_LOG(@"ERROR: Could not create content view for %@", bundleID);
+            [[MWBackgrounderManager sharedInstance] setForeground:bundleID enabled:NO];
+            [[MWBackgrounderManager sharedInstance] setForegroundSceneID:(sceneID ?: bundleID) enabled:NO];
+            [MWSceneHelper sleepScene:bundleID];
+            mw_windowDidClose(bundleID);
             return;
         }
 
@@ -304,9 +365,12 @@ void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
         }
 
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            if (!mwEnabled || generation != mwGeneration || !windowView.superview) return;
             [windowView updateLayers];
             [windowView layoutSubviews];
-            mw_keyboard_attach(windowView);
+            void *previous = rl_hook_owner_scope(&mwSceneOwner);
+            @try { mw_keyboard_attach(windowView); }
+            @finally { rl_hook_owner_scope(previous); }
         });
     });
 }
@@ -315,9 +379,13 @@ void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
 #pragma mark - SBApplication: Force Medusa capability
 // ============================================================
 
+%group MWScaleHooks
 %hook SBApplication
 - (BOOL)isMedusaCapable {
-    NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:SCALE_MODE_PLIST];
+    if (!mwEnabled) return %orig;
+    static NSDictionary *prefs; static CFAbsoluteTime checked;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (!checked || now - checked > 10) { prefs = [NSDictionary dictionaryWithContentsOfFile:SCALE_MODE_PLIST]; checked = now; }
     if (prefs) {
         NSString *bid = self.bundleIdentifier;
         id val = prefs[bid];
@@ -325,6 +393,7 @@ void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
     }
     return %orig;
 }
+%end
 %end
 
 // ============================================================
@@ -335,27 +404,7 @@ void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
 - (void)applicationDidFinishLaunching:(id)application {
     %orig;
 
-    MW_LOG(@"SpringBoard launched, setting up MilkyWay Reborn");
-    [MWThemeManager sharedInstance];
-
-    MWPassthroughWindow *window = [[MWPassthroughWindow alloc] init];
-    window.frame = [MWPassthroughWindow screenBoundsForView:window];
-    window.backgroundColor = [UIColor clearColor];
-    window.clipsToBounds = YES;
-
-    if ([MWPassthroughWindow followsSceneRotation]) {
-        UIViewController *vc = [[UIViewController alloc] init];
-        window.rootViewController = vc;
-        MWPassthroughView *ptView = [[MWPassthroughView alloc] init];
-        vc.view = ptView;
-        vc.view.backgroundColor = [UIColor clearColor];
-    }
-
-    window.windowLevel = UIWindowLevelStatusBar - 50;      // above the Home Screen, below the keyboard
-    [MWPassthroughWindow setSharedInstance:window];
-    window.hidden = NO;
-    mw_startFollowingDisplay();
-    MW_LOG(@"Passthrough window created");
+    if (mwEnabled) mw_setupPassthroughWindowIfNeeded();
 }
 %end
 
@@ -388,17 +437,17 @@ void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
 %hook SBFluidSwitcherItemContainer
 - (id)initWithFrame:(CGRect)frame {
     id orig = %orig;
-    if (orig) {
-        UILongPressGestureRecognizer *longPress = [[UILongPressGestureRecognizer alloc]
-            initWithTarget:orig action:@selector(mw_longPressAction:)];
-        [(UIView *)orig addGestureRecognizer:longPress];
-    }
+    mw_attachLongPress(orig);
     return orig;
+}
+- (void)didMoveToWindow {
+    %orig;
+    if (mwEnabled && [(UIView *)self window]) mw_attachLongPress((UIView *)self);
 }
 
 %new
 - (void)mw_longPressAction:(UIGestureRecognizer *)gesture {
-    if (gesture.state != UIGestureRecognizerStateBegan) return;
+    if (!mwEnabled || gesture.state != UIGestureRecognizerStateBegan) return;
 
     MW_LOG(@"Long press detected on SBFluidSwitcherItemContainer");
 
@@ -424,7 +473,8 @@ void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
         return;
     }
 
-    mw_createWindowForApp(bundleID, sceneID);
+    NSUInteger generation = mwGeneration;
+    dispatch_async(dispatch_get_main_queue(), ^{ if (generation == mwGeneration) mw_createWindowForApp(bundleID, sceneID); });
 
     // Dismiss switcher
     Class mainSwitcher = NSClassFromString(@"SBMainSwitcherViewController");
@@ -444,17 +494,17 @@ void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
 %hook SBAppSwitcherPageView
 - (id)initWithFrame:(CGRect)frame {
     id orig = %orig;
-    if (orig) {
-        UILongPressGestureRecognizer *longPress = [[UILongPressGestureRecognizer alloc]
-            initWithTarget:orig action:@selector(mw_longPressAction:)];
-        [(UIView *)orig addGestureRecognizer:longPress];
-    }
+    mw_attachLongPress(orig);
     return orig;
+}
+- (void)didMoveToWindow {
+    %orig;
+    if (mwEnabled && [(UIView *)self window]) mw_attachLongPress((UIView *)self);
 }
 
 %new
 - (void)mw_longPressAction:(UIGestureRecognizer *)gesture {
-    if (gesture.state != UIGestureRecognizerStateBegan) return;
+    if (!mwEnabled || gesture.state != UIGestureRecognizerStateBegan) return;
 
     MW_LOG(@"Long press detected on SBAppSwitcherPageView");
 
@@ -473,7 +523,8 @@ void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
     id processState = [app processState];
     if (!processState || ![processState isRunning]) return;
 
-    mw_createWindowForApp(bundleID, sceneID);
+    NSUInteger generation = mwGeneration;
+    dispatch_async(dispatch_get_main_queue(), ^{ if (generation == mwGeneration) mw_createWindowForApp(bundleID, sceneID); });
 
     Class mainSwitcher = NSClassFromString(@"SBMainSwitcherViewController");
     if (mainSwitcher) {
@@ -492,8 +543,10 @@ void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
 #pragma mark - FBScene: Force foreground for managed scenes
 // ============================================================
 
+%group MWSceneHooks
 %hook FBScene
 - (void)updateSettings:(id)settings withTransitionContext:(id)ctx completion:(id)completion {
+    if (!mw_hasManagedScenes()) { %orig; return; }
     MWBackgrounderManager *mgr = [MWBackgrounderManager sharedInstance];
     if ([mgr shouldKeepForeground:self]) {
         // ALWAYS let the update through but force foreground=YES
@@ -521,7 +574,7 @@ void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
 
 %hook UIMutableApplicationSceneSettings
 - (void)setDeactivationReasons:(unsigned long long)reasons {
-    if (reasons != 0) {
+    if (reasons != 0 && mw_hasManagedScenes()) {
         MWBackgrounderManager *mgr = [MWBackgrounderManager sharedInstance];
 
         // Try to find identifier on self
@@ -567,6 +620,7 @@ void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
 
 %hook SBApplication
 - (void)_didExitWithContext:(id)ctx {
+    if (!mw_hasManagedScenes()) { %orig; return; }
     MWBackgrounderManager *mgr = [MWBackgrounderManager sharedInstance];
     if ([self respondsToSelector:@selector(bundleIdentifier)]) {
         NSString *bid = [self bundleIdentifier];
@@ -574,11 +628,10 @@ void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
             [mgr setForeground:bid enabled:NO];
             [MWPassthroughWindow removeWindowedId:bid];
             mw_keyboard_detach(bid);
-            // Clean up RBS assertion
-            id assertion = _activeAssertions[bid];
-            if (assertion && [assertion respondsToSelector:@selector(invalidate)])
-                [assertion invalidate];
-            [_activeAssertions removeObjectForKey:bid];
+            [MWSceneHelper stopKeepAliveForBundleID:bid];
+            for (NSString *sid in [mgr.foregroundSceneIDs copy])
+                if ([sid containsString:bid]) [mgr setForegroundSceneID:sid enabled:NO];
+            mw_windowDidClose(bid);
         }
     }
     %orig;
@@ -595,7 +648,7 @@ void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
 
 %hook _UISceneHostingActivationStateHostComponent
 - (void)setForeground:(BOOL)fg {
-    if (!fg) {
+    if (!fg && mw_hasManagedScenes()) {
         // Check if any managed apps should stay foreground
         MWBackgrounderManager *mgr = [MWBackgrounderManager sharedInstance];
         if ([mgr.foregroundBundleIDs count] > 0 || [mgr.foregroundSceneIDs count] > 0) {
@@ -643,9 +696,21 @@ void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
 %hook FBSceneLayerManager
 - (void)_setLayers:(id)layers {
     %orig;
-    [MWPassthroughWindow notifyUpdateLayers];
+    if (mw_hasManagedScenes()) [MWPassthroughWindow notifyUpdateLayers];
 }
 %end
+%end
+
+static void mw_installSceneHooks(void) {
+    static BOOL installed;
+    if (!installed) {
+        installed = YES;
+        void *previous = rl_hook_owner_scope(&mwSceneOwner);
+        @try { %init(MWSceneHooks); %init(MWScaleHooks); }
+        @finally { rl_hook_owner_scope(previous); }
+    }
+    rl_hooks_set_owner_active(&mwSceneOwner, YES);
+}
 
 // ============================================================
 #pragma mark - SBIconView: Context Menu shortcut
@@ -655,20 +720,26 @@ static NSString *const kMWOpenWindowType = @"com.milkyway.reborn.openwindow";
 
 // starts the app in the background and puts its scene into a window as soon as there is one
 static void mw_openInWindow(NSString *bundleID) {
-    if (!bundleID.length) return;
+    if (!mwEnabled || !bundleID.length || mwLaunchTimers[bundleID]) return;
+    mw_installSceneHooks();
+    if (!mwLaunchTimers) mwLaunchTimers = [NSMutableDictionary dictionary];
     MW_LOG(@"Open in Window shortcut for %@", bundleID);
 
     [(SpringBoard *)[UIApplication sharedApplication] launchApplicationWithIdentifier:bundleID suspended:YES];
 
     __block dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
     dispatch_source_set_timer(timer, dispatch_walltime(NULL, 0), 0.3 * NSEC_PER_SEC, 0);
+    mwLaunchTimers[bundleID] = timer;
     __block int attempts = 0;
     dispatch_source_set_event_handler(timer, ^{
+        if (!mwEnabled || !timer || dispatch_source_testcancel(timer)) return;
         attempts++;
         if (attempts > 20) {
             MW_LOG(@"Timed out waiting for scene for %@", bundleID);
             dispatch_source_cancel(timer);
+            [mwLaunchTimers removeObjectForKey:bundleID];
             timer = nil;
+            if (!mw_hasManagedScenes() && !mwLaunchTimers.count) rl_hooks_set_owner_active(&mwSceneOwner, NO);
             return;
         }
 
@@ -682,6 +753,7 @@ static void mw_openInWindow(NSString *bundleID) {
 
         MW_LOG(@"Scene found: %@ for %@", sceneID, bundleID);
         dispatch_source_cancel(timer);
+        [mwLaunchTimers removeObjectForKey:bundleID];
         timer = nil;
 
         mw_createWindowForApp(bundleID, sceneID);
@@ -692,6 +764,7 @@ static void mw_openInWindow(NSString *bundleID) {
 %hook SBIconView
 - (NSArray *)applicationShortcutItems {
     NSArray *orig = %orig;
+    if (!mwEnabled) return orig;
 
     NSString *appID = nil;
     if ([self respondsToSelector:@selector(applicationBundleIdentifier)])
@@ -714,7 +787,7 @@ static void mw_openInWindow(NSString *bundleID) {
 }
 
 + (void)activateShortcut:(SBSApplicationShortcutItem *)item withBundleIdentifier:(NSString *)bundleID forIconView:(id)iconView {
-    if (![[item type] isEqualToString:kMWOpenWindowType]) {
+    if (!mwEnabled || ![[item type] isEqualToString:kMWOpenWindowType]) {
         %orig;
         return;
     }
@@ -725,9 +798,10 @@ static void mw_openInWindow(NSString *bundleID) {
 // iOS 17 and later (seen on 27): the icon's menu is dispatched by this class, +[SBIconView activateShortcut:...] is
 // gone. Not handled here, the item launches the app the normal way.
 static BOOL mw_handleShortcut(SBSApplicationShortcutItem *item, NSString *bundleID) {
-    if (![item respondsToSelector:@selector(type)] || ![[item type] isEqualToString:kMWOpenWindowType]) return NO;
+    if (!mwEnabled || ![item respondsToSelector:@selector(type)] || ![[item type] isEqualToString:kMWOpenWindowType]) return NO;
     NSString *app = bundleID ?: item.bundleIdentifierToLaunch;
-    dispatch_async(dispatch_get_main_queue(), ^{ mw_openInWindow(app); });        // the menu closes first
+    NSUInteger generation = mwGeneration;
+    dispatch_async(dispatch_get_main_queue(), ^{ if (generation == mwGeneration) mw_openInWindow(app); });        // the menu closes first
     return YES;
 }
 
@@ -765,33 +839,60 @@ static void mw_setupPassthroughWindowIfNeeded(void) {
     }
     window.windowLevel = UIWindowLevelStatusBar - 50;      // above the Home Screen, below the keyboard
     [MWPassthroughWindow setSharedInstance:window];
-    window.hidden = NO;
-    mw_startFollowingDisplay();
+    window.hidden = YES;
     MW_LOG(@"Passthrough window created at RUNTIME (no respring)");
 }
 
-static void mw_attachGestureToView(UIView *v) {
-    const char *cn = object_getClassName(v);
-    if (cn && (strstr(cn, "SBFluidSwitcherItemContainer") || strstr(cn, "SBAppSwitcherPageView"))) {
-        if (![v respondsToSelector:@selector(mw_longPressAction:)]) { /* class not hooked yet */ }
-        else if (!objc_getAssociatedObject(v, "mw_gr")) {
-            UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc]
-                initWithTarget:v action:@selector(mw_longPressAction:)];
-            [v addGestureRecognizer:lp];
-            objc_setAssociatedObject(v, "mw_gr", lp, OBJC_ASSOCIATION_RETAIN);
-            MW_LOG(@"Attached long-press to existing %s at runtime", cn);
-        }
-    }
-    for (UIView *s in v.subviews) mw_attachGestureToView(s);
+static void mw_runtimeActivate(void) {
+    if (!mwEnabled) return;
+    NSArray *views = rl_find_views("SBFluidSwitcherItemContainer");
+    if (!views.count) views = rl_find_views("SBAppSwitcherPageView");
+    for (UIView *view in views) mw_attachLongPress(view);
 }
 
-static void mw_runtimeActivate(void) {
-    mw_setupPassthroughWindowIfNeeded();
-    UIApplication *app = [UIApplication sharedApplication];
-    for (UIWindow *w in app.windows) mw_attachGestureToView(w);
-    for (UIScene *sc in app.connectedScenes)
-        if ([sc isKindOfClass:[UIWindowScene class]])
-            for (UIWindow *w in ((UIWindowScene *)sc).windows) mw_attachGestureToView(w);
+static BOOL mw_setEnabled(BOOL enabled) {
+    mwGeneration++;
+    mwEnabled = enabled;
+    if (enabled) {
+        mw_runtimeActivate();
+        return YES;
+    }
+
+    rl_hooks_set_owner_active(&mwSceneOwner, NO);
+    mw_stopFollowingDisplay();
+    for (dispatch_source_t timer in mwLaunchTimers.allValues) dispatch_source_cancel(timer);
+    [mwLaunchTimers removeAllObjects];
+
+    for (UIGestureRecognizer *gesture in [mwGestures copy]) {
+        UIView *view = gesture.view;
+        if (view) {
+            [view removeGestureRecognizer:gesture];
+            objc_setAssociatedObject(view, "mw_gr", nil, OBJC_ASSOCIATION_RETAIN);
+        }
+    }
+    [mwGestures removeAllObjects];
+
+    MWBackgrounderManager *mgr = [MWBackgrounderManager sharedInstance];
+    NSArray *bundles = [mgr.foregroundBundleIDs copy];
+    [mgr.foregroundBundleIDs removeAllObjects];
+    [mgr.foregroundSceneIDs removeAllObjects];
+    [MWSceneHelper stopAllKeepAlive];
+
+    UIView *holder = [MWPassthroughWindow contentHolder];
+    for (UIView *view in [holder.subviews copy]) {
+        if ([view isKindOfClass:[MWWindowView class]]) [(MWWindowView *)view closeButtonAction:nil];
+    }
+    for (NSString *bundle in bundles) {
+        [MWSceneHelper sleepScene:bundle];
+        [MWPassthroughWindow removeWindowedId:bundle];
+    }
+    for (id assertion in _activeAssertions.allValues)
+        if ([assertion respondsToSelector:@selector(invalidate)]) [assertion invalidate];
+    [_activeAssertions removeAllObjects];
+    mw_keyboard_detach_all();
+    [[MWPassthroughWindow sharedInstance] setOrientationTracking:NO];
+    [MWPassthroughWindow sharedInstance].hidden = YES;
+    return YES;
 }
 
 // ============================================================
@@ -804,12 +905,14 @@ static void mw_runtimeActivate(void) {
         [MWBackgrounderManager sharedInstance];
         MW_LOG(@"Loaded (iOS %@)", [[UIDevice currentDevice] systemVersion]);
         %init;
+        rl_native_lifecycle("MilkyWay", ^BOOL(BOOL enabled) { return mw_setEnabled(enabled); });
         // If SpringBoard is ALREADY running (opainject, no respring), do the launch-time
         // setup now against the live UI so the app-switcher hold works immediately.
         if ([[[NSBundle mainBundle] bundleIdentifier] isEqualToString:@"com.apple.springboard"]) {
+            NSUInteger generation = mwGeneration;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
-                @try { mw_runtimeActivate(); } @catch (__unused NSException *e) {}
+                @try { if (mwEnabled && generation == mwGeneration) mw_runtimeActivate(); } @catch (__unused NSException *e) {}
             });
         }
     }
