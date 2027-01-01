@@ -114,6 +114,7 @@ void rl_gone_clear(void);                    // takes those messages back
 // ---- helpers for the app ----
 extern int g_rl_keepalive;                 // 1 while SpringBoard holds that assertion
 int  rl_keepalive(void);                     // SpringBoard keeps this app running in the background; 0 = assertion held
+void rl_stop_keepalive(void);
 id   rl_protect(int pid, int band);          // SpringBoard keeps iOS from ending that process when memory runs short, for as long as the result lives
 int  rl_app_icon(NSString *bundle, NSString *path);     // SpringBoard writes the icon of an app as PNG; 0 = written (not in app engines)
 int  rl_screenshot(NSString *path);          // SpringBoard writes a PNG of the screen to that path; 0 = written

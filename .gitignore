@@ -1,5 +1,34 @@
 build/
+/build-artifacts/
 DerivedData/
 xcuserdata/
 *.xcuserstate
 .DS_Store
+._*
+*.xcarchive/
+*.dSYM/
+*.ipa
+*.log
+
+# Local dependencies, tools and signing material
+/third_party/
+/tools/
+/sign-local.sh
+*.p12
+*.pfx
+*.mobileprovision
+*.provisionprofile
+*.p8
+*.pem
+*.key
+
+# Local notes and workspace configuration
+/.agents/
+/.codex/
+/AGENTS.md
+/*.local.md
+/docs/*.md
+/docs/local/
+
+# External source packages
+/source_packages/

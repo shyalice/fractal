@@ -123,6 +123,11 @@ void sources_refresh(void (^done)(void)) {
     for (NSDictionary *s in all) { dispatch_group_enter(g); fetch(s[@"url"], ^{ dispatch_group_leave(g); }); }
     dispatch_group_notify(g, dispatch_get_main_queue(), ^{ if (done) done(); });
 }
+void sources_refresh_source(NSString *url, void (^done)(void)) {
+    load();
+    if (!url.length) { if (done) dispatch_async(dispatch_get_main_queue(), done); return; }
+    fetch(url, ^{ if (done) dispatch_async(dispatch_get_main_queue(), done); });
+}
 
 // ---------------- installed packages ----------------
 NSComparisonResult sources_compare_versions(NSString *a, NSString *b);

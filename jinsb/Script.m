@@ -55,7 +55,7 @@ void rl_when_app_gone(id target, SEL selector, NSUInteger argument);
 @implementation ScriptTweak
 @end
 
-static JSVirtualMachine *gVM; static NSMutableDictionary<NSString *, ScriptTweak *> *gTweaks;
+static JSVirtualMachine *gVM; static NSMutableDictionary<NSString *, ScriptTweak *> *gTweaks; static BOOL gRuntimeStopped;
 static void once(void) { static dispatch_once_t t; dispatch_once(&t, ^{ gVM = [JSVirtualMachine new]; gTweaks = [NSMutableDictionary dictionary]; }); }
 static void fail(JSContext *c, NSString *format, ...) NS_FORMAT_FUNCTION(2, 3);
 static void fail(JSContext *c, NSString *format, ...) {
@@ -492,6 +492,31 @@ void script_set_active(NSString *identifier, BOOL active) {
 }
 BOOL script_is_loaded(NSString *identifier) { once(); if (rl_resident_has(identifier)) return YES; @synchronized (gTweaks) { return gTweaks[identifier] != nil; } }
 BOOL script_is_running(NSString *identifier) { once(); if (rl_resident_has(identifier)) return rl_resident_is_active(identifier); @synchronized (gTweaks) { return gTweaks[identifier].active; } }
+
+void script_set_runtime_stopped(BOOL stopped) {
+    gRuntimeStopped = stopped;
+    if (stopped) {
+        for (NSString *identifier in rl_tweak_names()) if (rl_tweak_on(identifier)) script_set_active(identifier, NO);
+        for (NSDictionary *package in sources_installed()) if (rl_tweak_on(package[@"id"])) script_set_active(package[@"id"], NO);
+    }
+}
+
+BOOL script_reload_all(void) {
+    gRuntimeStopped = NO;
+    script_adopt();
+    script_start_all();
+    return YES;
+}
+
+void script_kill_all(void) {
+    gRuntimeStopped = YES;
+    rl_resident_adopt(@[]);
+    once();
+    NSArray<NSString *> *identifiers;
+    @synchronized (gTweaks) { identifiers = [gTweaks.allKeys copy]; }
+    for (NSString *identifier in identifiers) script_set_active(identifier, NO);
+    rl_log(@"[JS] all script runtimes stopped");
+}
 
 NSString *script_eval(NSString *code) {
     once(); if (!g_rl_ready) return @"the bridge is not ready (Inject first)";

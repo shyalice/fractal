@@ -1,12 +1,16 @@
-//  ViewController.h
+
 #import <UIKit/UIKit.h>
-@interface ViewController : UIViewController       // storyboard placeholder
+@interface ViewController : UIViewController
 @end
 @interface MainViewController : UIViewController
-+ (instancetype)shared;      // one for the app: a shortcut may have started the injection before there is a window
++ (instancetype)shared;
+- (BOOL)busy;
+- (void)injectThen:(void (^)(void))done;
+- (void)runtimeWasKilled;
 @end
-void respring_present(UIViewController *host);     // Respring.m
-// app log (Documents/jinsb_log.txt + on screen)
+void respring_present(UIViewController *host);
+
 void app_log(const char *line);
 NSString *app_log_text(void);
 extern NSString *const AppLogDidChange;
+void kill_in_background(void (^done)(NSString *why));
