@@ -1,7 +1,7 @@
 {
   "id": "com.jinsb.carrieroverride",
   "name": "Carrier Override",
-  "version": "1.0.3",
+  "version": "1.0.2",
   "bundled": false,
   "author": "jinsb",
   "section": "Status Bar",
@@ -9,7 +9,6 @@
   "prefs": [
     { "key": "primary", "title": "Primary SIM name", "kind": "text", "default": "" },
     { "key": "secondary", "title": "Secondary SIM name", "kind": "text", "default": "" },
-    { "key": "purgeArchive", "title": "Force remove old archive (temporary)", "kind": "switch", "default": false },
     { "kind": "note", "title": "Live mode changes the running cellular entry without touching the signal bars or clock. Leave a SIM field empty to keep its stock name." }
   ]
 }
