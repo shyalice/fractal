@@ -198,6 +198,14 @@ function fields(t, base, out) {                  // the numbers of a struct, in 
     off = Math.ceil(off / probe.align) * probe.align; fields(part, base + off, out); off += probe.size; align = Math.max(align, probe.align); i = to; }
   return { size: Math.ceil(off / align) * align, align };
 }
+const layouts = new Map();
+function structLayout(t) {
+  if (layouts.has(t)) return layouts.get(t);
+  const members = [], layout = fields(t, 0, members);
+  const result = layout ? { size: layout.size, members } : null;
+  if (layouts.size < 256) layouts.set(t, result);
+  return result;
+}
 const read = (t, at) => { switch (t) { case 'c': return view.getInt8(at); case 'C': return bytes[at]; case 'B': return bytes[at] !== 0; case 's': return view.getInt16(at, true); case 'S': return view.getUint16(at, true); case 'i': case 'l': return view.getInt32(at, true);
   case 'I': case 'L': return view.getUint32(at, true); case 'q': return Number(view.getBigInt64(at, true)); case 'Q': return Number(view.getBigUint64(at, true)); case 'f': return view.getFloat32(at, true); case 'd': return view.getFloat64(at, true); } };
 // A number of JavaScript is exact up to 2^53. NSNotFound (2^63 - 1) reads as 2^63 and has to go back as what it was.
@@ -211,7 +219,7 @@ function toScript(t, at) {                       // one value of type t at mem[a
     case ':': { const p = u64[at >> 3]; return p ? nameOf(p) : null; }
     case '*': return text(u64[at >> 3]);
     case '^': case '?': { const p = u64[at >> 3]; return p < 9007199254740992n ? Number(p) : new Pointer(p); }
-    case '{': { const f = []; return fields(t, 0, f) && f.length <= 32 ? f.map(([k, o]) => Number(read(k, at + o))) : null; }
+    case '{': { const layout = structLayout(t); return layout && layout.members.length <= 32 ? layout.members.map(([k, o]) => Number(read(k, at + o))) : null; }
     default: return t[0] in SIZES ? read(t[0], at) : null;
   }
 }
@@ -228,11 +236,11 @@ function fromScript(v, t, at, held) {            // script value -> mem[at] (32 
     case ':': u64[at >> 3] = typeof v === 'string' ? SEL(v) : 0n; return true;
     case '*': u64[at >> 3] = v === null || v === undefined ? 0n : cstring(v, held); return true;
     case '^': case '?': u64[at >> 3] = v instanceof Pointer ? v.p : typeof v === 'number' ? whole(v, true) : 0n; return true;
-    case '{': { const f = []; if (!Array.isArray(v) || !fields(t, 0, f) || f.length > 32) return false; f.forEach(([k, o], i) => write(k, at + o, v[i] || 0)); return true; }
+    case '{': { if (!Array.isArray(v)) return false; const layout = structLayout(t); if (!layout || layout.members.length > 32) return false; layout.members.forEach(([k, o], i) => write(k, at + o, v[i] || 0)); return true; }
     default: if (!(t[0] in SIZES)) return false; write(t[0], at, v); return true;
   }
 }
-const clear = (at, n) => bytes.fill(0, at, at + n), room = t => { if (t[0] !== '{') return 16; const f = fields(t, 0, []); return f ? f.size : 0; };
+const clear = (at, n) => bytes.fill(0, at, at + n), room = t => { if (t[0] !== '{') return 16; const layout = structLayout(t); return layout ? layout.size : 0; };
 
 // ---------------- messages ----------------
 const text = p => p ? objectOf(mo(CLASS('NSString'), 'stringWithUTF8String:', p)) : null;
