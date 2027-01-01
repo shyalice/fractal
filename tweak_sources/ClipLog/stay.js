@@ -24,9 +24,17 @@ function add(e) {
 // Paste"), which takes as long as they like. So nothing of it is read on the main thread: an operation queue does it, and its
 // result is looked for from time to time, for two minutes.
 const KINDS = [["com.compuserve.gif", "gif"], ["public.png", "png"], ["public.jpeg", "jpg"], ["public.heic", "heic"], ["org.webmproject.webp", "webp"], ["public.tiff", "tiff"]], board = () => cls("UIPasteboard").generalPasteboard();
+// iOS's question comes from the process "pasted" as an alert of SpringBoard. With the setting "allow" it is answered here and not
+// shown - only the one for a read of ours: one answer per read, within 5 seconds. What other apps ask is always shown.
+let asked = 0;
+if (!hook("SBAlertItemsController", "activateAlertItem:", (self, orig, item) => {
+  const how = String(pref("allow")), answer = how === "Always allow" ? 1 : how === "Never allow" ? 0 : -1;
+  if (answer < 0 || Date.now() - asked > 5000 || !item || !item.isKindOfClass_(cls("SBUserNotificationAlert")) || String(item.valueForKey_("alertSource")) !== "pasted") return orig();
+  asked = 0; after(0, () => { item._sendResponseAndCleanUp_(answer); log(answer ? "the paste was allowed" : "the paste was not allowed"); });
+})) log("iOS's question cannot be answered here");
 const queue = cls("NSOperationQueue").alloc().init(); queue.setMaxConcurrentOperationCount_(3); let seen = -1;
 function fetch(selector, argument, use) {
-  const op = cls("NSInvocationOperation").alloc().initWithTarget_selector_object_(board(), selector, argument), change = seen; let left = 480; queue.addOperation_(op);
+  const op = cls("NSInvocationOperation").alloc().initWithTarget_selector_object_(board(), selector, argument), change = seen; let left = 480; asked = Date.now(); queue.addOperation_(op);
   const wait = () => after(0.25, () => { if (change !== seen) return; if (!op.isFinished()) { if (left-- > 0) wait(); else log("nothing came: the app that copied did not hand it over, or iOS still asks"); return; } safe("pasteboard", () => use(op.result())); }); wait();
 }
 function takeImage(type, ending) {
