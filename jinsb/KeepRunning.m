@@ -65,6 +65,21 @@ static BOOL record(void (^change)(keep_record *r)) {       // NO: it could not b
     }
 }
 static atomic_bool g_stop_requested;
+// The watcher belongs to the current keep-alive session. Previously it was
+// created once and kept waking a serial queue every second even after Stop had
+// cleared g_kept, so a stopped Fractal still did background work forever.
+static dispatch_source_t g_watch_tick, g_watch_end;
+static id g_watch_foreground, g_watch_background;
+static uint64_t g_watch_since;
+static BOOL g_watch_quiet;
+static void watch_stop(void) {
+    if (g_watch_tick) { dispatch_source_cancel(g_watch_tick); g_watch_tick = nil; }
+    if (g_watch_end) { dispatch_source_cancel(g_watch_end); g_watch_end = nil; }
+    NSNotificationCenter *c = NSNotificationCenter.defaultCenter;
+    if (g_watch_foreground) { [c removeObserver:g_watch_foreground]; g_watch_foreground = nil; }
+    if (g_watch_background) { [c removeObserver:g_watch_background]; g_watch_background = nil; }
+    g_watch_quiet = NO;
+}
 static BOOL running(void) { return !g_stop_requested && g_rl_ready && inj_target_alive(); }
 static BOOL in_front(void) {      // (applicationState says "background" until the window is there)
     for (UIScene *s in UIApplication.sharedApplication.connectedScenes) if (s.activationState == UISceneActivationStateForegroundActive || s.activationState == UISceneActivationStateForegroundInactive) return YES;
@@ -169,15 +184,15 @@ static void springboard_ended(void) {        // main thread; asked again every s
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ if (g_opened) { leaving = NO; forget(kSoon); return; } exit(0); });
 }
 static void watch(void) {
-    static dispatch_source_t tick, end; static uint64_t since; static BOOL quiet; if (tick) return; NSNotificationCenter *c = NSNotificationCenter.defaultCenter;
-    [c addObserverForName:UIApplicationWillEnterForegroundNotification object:nil queue:nil usingBlock:^(NSNotification *n) { if (!inj_target_alive()) g_opened = YES; }];
-    [c addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil usingBlock:^(NSNotification *n) { g_opened = NO; }];
-    dispatch_queue_t q = dispatch_queue_create("rl.keep.watch", DISPATCH_QUEUE_SERIAL); since = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    if (g_watch_tick) return; NSNotificationCenter *c = NSNotificationCenter.defaultCenter;
+    g_watch_foreground = [c addObserverForName:UIApplicationWillEnterForegroundNotification object:nil queue:nil usingBlock:^(NSNotification *n) { if (!inj_target_alive()) g_opened = YES; }];
+    g_watch_background = [c addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil usingBlock:^(NSNotification *n) { g_opened = NO; }];
+    dispatch_queue_t q = dispatch_queue_create("rl.keep.watch", DISPATCH_QUEUE_SERIAL); g_watch_since = clock_gettime_nsec_np(CLOCK_MONOTONIC); g_watch_quiet = NO;
     void (^look)(void) = ^{ @autoreleasepool {
         if (!inj_target_alive()) { record(NULL); if (g_kept && g_rec.wanted) dispatch_async(dispatch_get_main_queue(), ^{ springboard_ended(); }); return; }
-        if (!quiet && clock_gettime_nsec_np(CLOCK_MONOTONIC) - since > KEEP_QUIET * NSEC_PER_SEC) { quiet = YES; if (g_kept) record(^(keep_record *r) { keep_fresh(r); }); } } };
-    tick = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q); dispatch_source_set_timer(tick, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC, NSEC_PER_SEC / 3); dispatch_source_set_event_handler(tick, look); dispatch_resume(tick);
-    end = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, (uintptr_t)g_inj_sbpid, DISPATCH_PROC_EXIT, q); if (end) { dispatch_source_set_event_handler(end, look); dispatch_resume(end); }      // (at once, where iOS allows it)
+        if (!g_watch_quiet && clock_gettime_nsec_np(CLOCK_MONOTONIC) - g_watch_since > KEEP_QUIET * NSEC_PER_SEC) { g_watch_quiet = YES; if (g_kept) record(^(keep_record *r) { keep_fresh(r); }); } } };
+    g_watch_tick = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q); dispatch_source_set_timer(g_watch_tick, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC, NSEC_PER_SEC / 3); dispatch_source_set_event_handler(g_watch_tick, look); dispatch_resume(g_watch_tick);
+    g_watch_end = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, (uintptr_t)g_inj_sbpid, DISPATCH_PROC_EXIT, q); if (g_watch_end) { dispatch_source_set_event_handler(g_watch_end, look); dispatch_resume(g_watch_end); }      // (at once, where iOS allows it)
 }
 static NSMutableDictionary<NSString *, id> *g_guards;      // SpringBoard's assertions on apps with tweaks; tweak queue only
 static void guard_app(NSString *bundle, int pid) {
@@ -210,6 +225,7 @@ void keep_injecting(BOOL asked) {
 void keep_injected(void) { go_on(); }
 void keep_stopping(void) {
     g_stop_requested = YES;
+    watch_stop();
     if (keep_is_on(kKeepRunning)) record(^(keep_record *r) { r->wanted = 0; });
     if (atomic_exchange(&g_kept, NO)) {
         for (NSString *name in @[kHold, kCheck, kSoon]) forget(name);

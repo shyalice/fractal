@@ -3,13 +3,14 @@
 
 #define T(s) NSLocalizedString(s, nil)        // <language>.lproj/Localizable.strings; the English text is the key
 
-typedef NS_ENUM(NSInteger, PrefKind) { PrefSwitch, PrefSlider, PrefText, PrefChoice, PrefNote };
+typedef NS_ENUM(NSInteger, PrefKind) { PrefSwitch, PrefSlider, PrefText, PrefChoice, PrefNote, PrefAction };
 
 // rows of a tweak: @{ key, title, kind, default, min, max, step, options }; nil = the tweak has no settings
 NSArray<NSDictionary *> *prefs_schema(NSString *tweak);
 id   prefs_get(NSString *tweak, NSString *key);
 void prefs_set(NSString *tweak, NSString *key, id value);    // nil = back to the default
 void prefs_reset(NSString *tweak);
+void prefs_action_run(NSString *tweak, NSDictionary *row, void (^completion)(BOOL ok, NSString *error));
 NSArray<NSDictionary *> *prefs_switches(void);              // for Shortcuts.swift: the switches of all tweaks that are on, @{ tweak, name, key, title }
 void prefs_keep_copy(void);                                 // once, before anything reads a setting
 

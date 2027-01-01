@@ -79,6 +79,26 @@ static NSString *number_text(double v, double step) {       // as many decimals 
         button.menu = [UIMenu menuWithChildren:items]; button.showsMenuAsPrimaryAction = YES; button.changesSelectionAsPrimaryAction = YES;
         [button sizeToFit]; CGRect f = button.frame; f.size.width = MIN(MAX(f.size.width, 60), 220); f.size.height = 36; button.frame = f;
         cell.accessoryView = button;
+    } else if (kind == PrefAction) {
+        cell.textLabel.text = nil;
+        UIButtonConfiguration *conf = [UIButtonConfiguration grayButtonConfiguration]; conf.cornerStyle = UIButtonConfigurationCornerStyleCapsule; conf.title = T(r[@"title"]);
+        UIButton *button = [UIButton buttonWithConfiguration:conf primaryAction:nil];
+        [button sizeToFit]; CGRect buttonFrame = button.frame; buttonFrame.size.width = MIN(MAX(buttonFrame.size.width, 120), 240); buttonFrame.size.height = 36; button.frame = buttonFrame;
+        __weak UIButton *weakButton = button;
+        [button addAction:[UIAction actionWithHandler:^(UIAction *a) {
+            [me.view endEditing:YES];
+            weakButton.enabled = NO;
+            prefs_action_run(tweak, r, ^(BOOL ok, NSString *error) {
+                weakButton.enabled = YES;
+                if (ok) for (NSString *key in r[@"clear"]) prefs_set(tweak, key, nil);
+                if (ok) [me.tableView reloadData];
+                NSString *title = ok ? T(@"Done") : T(@"Could not apply");
+                NSString *message = ok ? T(r[@"success"] ?: @"The archive operation completed.") : (error ?: T(@"The archive operation failed."));
+                UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
+                [alert addAction:[UIAlertAction actionWithTitle:T(@"OK") style:UIAlertActionStyleCancel handler:nil]]; [me presentViewController:alert animated:YES completion:nil];
+            });
+        }] forControlEvents:UIControlEventTouchUpInside];
+        cell.accessoryView = button;
     }
     return cell;
 }

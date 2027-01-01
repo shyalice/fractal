@@ -5,6 +5,10 @@
 // Opens kernel read/write, takes read-write sandbox extensions for the data volume (the call pumps are files in
 // /private/var/tmp), runs `hook` with fast kernel I/O open, then closes everything again. 0 = the hook ran.
 int kernel_run(void (*hook)(void));
+// Runs a small file operation while the data-volume sandbox extension issued by
+// the KRW session is live. This is the app-side equivalent of lara's guarded
+// overwrite helper; the operation itself still uses normal file APIs.
+int kernel_run_file_operation(void (^operation)(void));
 int kernel_busy(void);                                          // a session is open: ending this app now would leave it open for ever
 
 int fc_kread(uint64_t address, void *out, uint32_t size);       // 0 = read

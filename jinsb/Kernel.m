@@ -10,6 +10,9 @@ extern int64_t sandbox_extension_consume(const char *token);
 static void L(NSString *f, ...) { va_list ap; va_start(ap, f); NSString *s = [[NSString alloc] initWithFormat:f arguments:ap]; va_end(ap); app_log(s.UTF8String); }
 
 static KRWProcessLayout gLayout; static KRWInfo gInfo; static uint64_t gProc, gTask; static int gBulk, gSocket; static double gT0;
+static NSObject *gFileOperationLock;
+static void (^gFileOperation)(void);
+static void file_operation_hook(void) { if (gFileOperation) gFileOperation(); }
 
 uint64_t fc_strip(uint64_t pointer) {
     register uint64_t x0 __asm__("x0") = pointer; __asm__(".long 0xdac147e0" : "+r"(x0));      // xpacd x0
@@ -139,6 +142,16 @@ static int kernel_session(void (*hook)(void)) {
 }
 static _Atomic int g_sessions; int kernel_busy(void) { return g_sessions; }      // (this app must not end now, see above)
 int kernel_run(void (*hook)(void)) { g_sessions++; int r = kernel_session(hook); g_sessions--; return r; }
+int kernel_run_file_operation(void (^operation)(void)) {
+    if (!operation) return -1;
+    static dispatch_once_t once; dispatch_once(&once, ^{ gFileOperationLock = [NSObject new]; });
+    @synchronized (gFileOperationLock) {
+        gFileOperation = [operation copy];
+        int result = kernel_run(file_operation_hook);
+        gFileOperation = nil;
+        return result;
+    }
+}
 
 static void selftest_hook(void) {
     static uint8_t a[0x400], b[0x400]; double t0 = CFAbsoluteTimeGetCurrent();

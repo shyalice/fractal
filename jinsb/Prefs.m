@@ -7,6 +7,8 @@
 #import "Prefs.h"
 #import "Bridge.h"
 #import "Sources.h"
+#import "ArchiveOverride.h"
+#import "CarrierArchive.h"
 // The folders in Documents/Themes, read when the settings are first asked for. The folder is made here, so that it shows
 // up in the Files app.
 static NSArray<NSString *> *theme_options(void) {
@@ -140,6 +142,33 @@ void prefs_set(NSString *tweak, NSString *key, id value) {
     if (value) [NSUserDefaults.standardUserDefaults setObject:value forKey:store_key(tweak, key)];
     else [NSUserDefaults.standardUserDefaults removeObjectForKey:store_key(tweak, key)];
     notify(tweak);
+}
+void prefs_action_run(NSString *tweak, NSDictionary *row, void (^completion)(BOOL, NSString *)) {
+    if (!completion) return;
+    NSString *action = row[@"action"];
+    NSDictionary *archive = row[@"archive"];
+    if (![archive isKindOfClass:NSDictionary.class] || ![action isKindOfClass:NSString.class] ||
+        !([action isEqualToString:@"archive.apply"] || [action isEqualToString:@"archive.reset"])) {
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(NO, @"unsupported source action"); });
+        return;
+    }
+    carrier_archive_register();
+    NSString *path = archive[@"path"], *format = archive[@"format"];
+    NSDictionary *mapping = archive[@"values"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *error = nil; BOOL ok = NO;
+        if ([action isEqualToString:@"archive.reset"]) {
+            ok = archive_override_reset(path, &error);
+        } else {
+            NSMutableDictionary *values = [NSMutableDictionary dictionary];
+            if ([mapping isKindOfClass:NSDictionary.class]) for (NSString *name in mapping) {
+                NSString *key = mapping[name]; if ([key isKindOfClass:NSString.class]) values[name] = prefs_get(tweak, key) ?: @"";
+            }
+            NSData *data = archive_override_build(format, values, &error);
+            if (data) ok = archive_override_apply(path, data, &error);
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(ok, error); });
+    });
 }
 void prefs_reset(NSString *tweak) {
     for (NSDictionary *r in prefs_schema(tweak)) if ([r[@"key"] length]) [NSUserDefaults.standardUserDefaults removeObjectForKey:store_key(tweak, r[@"key"])];

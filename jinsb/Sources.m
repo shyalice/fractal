@@ -277,7 +277,7 @@ void sources_icon(NSDictionary *item, void (^done)(UIImage *)) {
 // ---------------- settings ----------------
 NSArray<NSDictionary *> *sources_prefs_schema(NSString *identifier) {
     NSArray *rows = sources_installed_package(identifier)[@"prefs"]; if (![rows isKindOfClass:NSArray.class] || !rows.count) return nil;
-    NSDictionary *kinds = @{ @"switch": @(PrefSwitch), @"slider": @(PrefSlider), @"text": @(PrefText), @"choice": @(PrefChoice), @"note": @(PrefNote) };
+    NSDictionary *kinds = @{ @"switch": @(PrefSwitch), @"slider": @(PrefSlider), @"text": @(PrefText), @"choice": @(PrefChoice), @"note": @(PrefNote), @"action": @(PrefAction) };
     NSMutableArray *out = [NSMutableArray array];
     for (NSDictionary *r in rows) {
         if (![r isKindOfClass:NSDictionary.class]) continue;
@@ -294,6 +294,13 @@ NSArray<NSDictionary *> *sources_prefs_schema(NSString *identifier) {
             case PrefChoice: { NSMutableArray *options = [NSMutableArray array]; if ([r[@"options"] isKindOfClass:NSArray.class]) for (id o in r[@"options"]) if (text(o)) [options addObject:text(o)];
                 if (!options.count) continue; m[@"options"] = options; m[@"default"] = text(def) && [options containsObject:text(def)] ? text(def) : options[0]; break; }
             case PrefNote: m[@"default"] = @""; break;
+            case PrefAction:
+                m[@"default"] = @"";
+                if (text(r[@"action"])) m[@"action"] = text(r[@"action"]);
+                if ([r[@"archive"] isKindOfClass:NSDictionary.class]) m[@"archive"] = r[@"archive"];
+                if ([r[@"clear"] isKindOfClass:NSArray.class]) m[@"clear"] = r[@"clear"];
+                if (text(r[@"success"])) m[@"success"] = text(r[@"success"]);
+                break;
         }
         [out addObject:m];
     }

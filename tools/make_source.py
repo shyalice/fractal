@@ -19,7 +19,7 @@ a = ap.parse_args()
 if bool(a.out) == bool(a.inline): die('give -o <folder> or --inline <file>')
 src = load(os.path.join(a.folder, 'source.json'))
 if not isinstance(src.get('name'), str): die('source.json needs "name"')
-KINDS = {'switch', 'slider', 'text', 'choice', 'note'}
+KINDS = {'switch', 'slider', 'text', 'choice', 'note', 'action'}
 packages = []
 tweaks = os.path.join(a.folder, 'tweaks')
 for name in sorted(os.listdir(tweaks)) if os.path.isdir(tweaks) else []:
@@ -48,6 +48,7 @@ if a.inline:
     repo = {'name': src['name'], 'description': src.get('description', ''), 'packages': []}
     if os.path.isfile(src_icon): repo['iconData'] = b64(src_icon)
     for p, js, icon in packages:
+        if p.get('bundled') is False: continue
         e = {k: p[k] for k in INDEX if k in p}; e['prefs'] = p.get('prefs', []); e['script'] = js
         if icon: e['iconData'] = b64(icon)
         repo['packages'].append(e)
