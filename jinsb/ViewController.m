@@ -125,7 +125,7 @@ void app_log(const char *line) {
         NSLog(@"[jinsb] %@", s);
     });
     if (!atomic_exchange(&gLogNotificationQueued, 1)) {
-        dispatch_async(dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
             atomic_store(&gLogNotificationQueued, 0);
             [NSNotificationCenter.defaultCenter postNotificationName:AppLogDidChange object:nil];
         });
