@@ -249,7 +249,8 @@ const classes = new Map(), CLASS = name => { let c = classes.get(name); if (!c) 
 const classOf = p => C('object_getClass', p), chains = new Map();
 const superclasses = c => { let l = chains.get(c); if (!l) { l = []; for (let k = c; k; k = C('class_getSuperclass', k)) l.push(k); chains.set(c, l); } return l; };       // the class itself first
 // What sort of result a method name promises (as ARC reads it): 1 = the caller owns it, 2 = init, which also takes its receiver
-function family(sel) { const n = sel.replace(/^_+/, ''); for (const [w, f] of [['alloc', 1], ['new', 1], ['copy', 1], ['mutableCopy', 1], ['init', 2]]) if (n.startsWith(w) && !/[a-z]/.test(n[w.length] || '')) return f; return 0; }
+const families = [['alloc', 1], ['new', 1], ['copy', 1], ['mutableCopy', 1], ['init', 2]];
+function family(sel) { const n = sel.replace(/^_+/, ''); for (const [w, f] of families) if (n.startsWith(w) && !/[a-z]/.test(n[w.length] || '')) return f; return 0; }
 const known = new Map();                         // class + selector -> the types of the method (that there is none is not remembered: it can come)
 function methodTypes(p, sel, c = classOf(p)) {
   const key = c + ':' + sel; let t = known.get(key); if (t) return t; const k = mo(p, 'methodSignatureForSelector:', SEL(sel)); if (!k.p) return null;
@@ -272,10 +273,18 @@ const write8 = (at, s, n) => { const e = Math.min(s.length, n - 1); for (let i =
 function note(now) { const was = noted; noted = now; view.setUint32(NOTE, 0, true); if (now) { write8(NOTE + 16, now[0], 104); write8(NOTE + 120, now[1], 136); view.setUint32(NOTE, 1, true); } return was; }
 const within = (tweak, fn) => { const was = running; running = tweak.id; try { return fn(); } finally { running = was; } };
 function sendTo(self, name, args) {              // self: { p, inv }
-  const c = classOf(self.p), key = c + ' ' + args.length + ' ' + name; let sel = chosen.get(key) || selectorFor(self.p, name, args.length);
-  const t = methodTypes(self.p, sel, c); if (!t) throw new Error('no method ' + sel); chosen.set(key, sel); if (t.list.length - 3 !== args.length) throw new Error(sel + ' takes ' + (t.list.length - 3) + ' argument(s), ' + args.length + ' given');
+  const c = classOf(self.p), key = c + ' ' + args.length + ' ' + name;
+  let plan = chosen.get(key);
+  if (!plan) {
+    const sel = selectorFor(self.p, name, args.length), t = methodTypes(self.p, sel, c);
+    if (!t) throw new Error('no method ' + sel);
+    plan = { sel, t, command: SEL(sel), fam: family(sel) };
+    chosen.set(key, plan);
+  }
+  const { sel, t, command, fam } = plan;
+  if (t.list.length - 3 !== args.length) throw new Error(sel + ' takes ' + (t.list.length - 3) + ' argument(s), ' + args.length + ' given');
   const s = take(), held = []; try {
-    const inv = Inv.invocationWithMethodSignature(t.sig), ret = t.list[0], fam = family(sel); u64[s >> 3] = self.p; inv.setArgumentAtIndex(BASE + s, 0); u64[s >> 3] = SEL(sel); inv.setArgumentAtIndex(BASE + s, 1);
+    const inv = Inv.invocationWithMethodSignature(t.sig), ret = t.list[0]; u64[s >> 3] = self.p; inv.setArgumentAtIndex(BASE + s, 0); u64[s >> 3] = command; inv.setArgumentAtIndex(BASE + s, 1);
     for (let i = 0; i < args.length; i++) { const at = s + 16, type = t.list[i + 3], n = room(type); if (!n || n > 512) throw new Error(sel + ': type ' + type); clear(at, n); if (!fromScript(args[i], type, at, held)) throw new Error(sel + ': argument ' + (i + 1) + ' (type ' + type + ') cannot be given from a script'); inv.setArgumentAtIndex(BASE + at, i + 2); }
     if (ret[0] === '@' || ret[0] === '#') { if (fam === 2) C('objc_retain', self.p); inv.retainArguments(); }      // (init takes its receiver)
     if (running) { const was = note([running, sel]); try { invoke(inv, s); } finally { note(was); } } else invoke(inv, s);
