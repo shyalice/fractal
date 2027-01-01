@@ -174,3 +174,11 @@
 "The font of the home screen, the lock screen, notifications and Control Centre; no file of iOS is changed. For a font of your own put the ttf or otf file, or a folder with its regular and bold files, into On My iPhone > jinsb > Fonts in the Files app, then open this app again. Apps, the status bar clock and some texts of iOS keep their font." = "主屏幕、锁定屏幕、通知和控制中心的字体；不会更改 iOS 的任何文件。使用自己的字体：在“文件”App 中把 ttf 或 otf 文件，或包含常规体和粗体文件的文件夹，放入 我的 iPhone > jinsb > Fonts，然后重新打开本 App。App、状态栏时钟和 iOS 的部分文字保持原字体。";
 "The tweak is off. Its switch is in the Tweaks tab." = "插件已关闭。开关在“插件”标签页中。";
 "The tweak starts when you inject its app in the Apps tab. Its switch is there too." = "在“应用”标签页中注入对应的应用后，插件就会启动。开关也在那里。";
+"Change Tweak Setting" = "更改插件设置";
+"Turns a switch of a tweak on or off without opening jinsb." = "无需打开 jinsb 即可打开或关闭插件的开关。";
+"Tweak Setting" = "插件设置";
+"Setting" = "设置";
+"Change" = "更改";
+"Toggle" = "切换";
+"Turn On" = "打开";
+"Turn Off" = "关闭";

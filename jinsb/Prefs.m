@@ -145,6 +145,16 @@ void prefs_reset(NSString *tweak) {
     notify(tweak);
 }
 
+NSArray<NSDictionary *> *prefs_switches(void) {
+    NSMutableArray *a = [NSMutableArray array];
+    void (^add)(NSString *, NSString *) = ^(NSString *tweak, NSString *name) {
+        for (NSDictionary *r in prefs_schema(tweak)) if ([r[@"kind"] integerValue] == PrefSwitch && [r[@"key"] length]) [a addObject:@{ @"tweak": tweak, @"name": name, @"key": r[@"key"], @"title": T(r[@"title"]) }];
+    };
+    for (NSString *t in rl_tweak_names()) if (rl_tweak_on(t)) add(t, t);
+    for (NSDictionary *p in sources_installed()) if (rl_device_fits(p[@"only"]) && rl_tweak_on(p[@"id"])) add(p[@"id"], p[@"name"] ?: p[@"id"]);
+    return a;
+}
+
 // ---- what a tweak asks (RLTweak.h) ----
 id rl_pref(const char *tweak, const char *key) { return tweak && key ? prefs_get(@(tweak), @(key)) : nil; }
 BOOL rl_pref_bool(const char *tweak, const char *key) { id v = rl_pref(tweak, key); return [v respondsToSelector:@selector(boolValue)] ? [v boolValue] : NO; }

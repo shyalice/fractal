@@ -7,6 +7,7 @@
 //    views("SBFooView")                    the views of that class in SpringBoard's windows
 //    after(seconds, fn)   every(seconds, fn)              timers (every returns a function that stops it)
 //    pref("key")   onPrefs(fn)             the tweak's settings (package.json "prefs")
+//    setPref("key", value)                 changes one of them, as if the user had
 //    onSwitch(on => ...)                   the tweak's switch in the Tweaks tab went on or off
 //    whenGone(obj, "setHidden:", 0)        a message SpringBoard sends itself when this app is gone
 //    log(...)                              the app's log
@@ -319,6 +320,7 @@ static NSString *const kPrelude = @""
 "function every(seconds, fn) { return __after(seconds, fn, true); }"
 "function pref(key) { return __pref(String(key)); }"
 "function onPrefs(fn) { __onPrefs(fn); }"
+"function setPref(key, value) { __setPref(String(key), value); }"
 "function onSwitch(fn) { __onSwitch(fn); }"
 "function traffic() { return __traffic(); }"
 "function post(name) { __post(String(name)); }"
@@ -392,6 +394,8 @@ static ScriptTweak *make_tweak(NSString *identifier) {
     c[@"__views"] = ^JSValue *(NSString *name) { JSContext *cc = [JSContext currentContext]; JSValue *a = [JSValue valueWithNewArrayInContext:cc]; NSUInteger i = 0;
         for (id v in rl_find_views(name.UTF8String)) a[i++] = obj_to_js(v, cc); return a; };
     c[@"__pref"] = ^JSValue *(NSString *key) { return obj_to_js(prefs_get(identifier, key), [JSContext currentContext]); };
+    c[@"__setPref"] = ^(NSString *key, JSValue *v) { id value = v.isBoolean ? @(v.toBool) : v.isNumber ? v.toNumber : v.isString ? v.toString : nil; BOOL known = NO;
+        for (NSDictionary *r in prefs_schema(identifier)) known |= [r[@"key"] isEqual:key]; if (value && known) prefs_set(identifier, key, value); else rl_log(@"[JS %@] setPref: %@", identifier, known ? @"a text, a number or true/false is needed" : @"no such setting"); };
     c[@"__onPrefs"] = ^(JSValue *fn) { ScriptTweak *t = weak; if (!t || !fn.isObject) return; [t.keep addObject:fn];
         rl_pref_changed(identifier.UTF8String, ^{ dispatch_async(rl_tweak_queue(), ^{ ScriptTweak *t2 = weak; if (t2.active && g_rl_ready) run_guarded(t2, @"onPrefs", ^{ [fn callWithArguments:@[]]; }); }); }); };
     c[@"__onSwitch"] = ^(JSValue *fn) { ScriptTweak *t = weak; if (t && fn.isObject) [t.switches addObject:fn]; };
