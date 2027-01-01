@@ -300,43 +300,69 @@ static void js_hook(void *vctx, const char *types, int token, uint8_t *frame, ui
     ScriptHook *hk = (__bridge ScriptHook *)vctx; ScriptTweak *tw = hk.tweak;
     if (!tw || gRuntimeStopped || !tw.active) { rl_hook_orig(token, frame, ret); return; }
     const rl_layout *L = hk.layout; NSMethodSignature *sig = hk.signature;
-    if (!L || !L->ok || !sig || (int)sig.numberOfArguments != L->nargs) { rl_hook_orig(token, frame, ret); return; }
+    if (!L || !L->ok || !sig) { rl_hook_orig(token, frame, ret); return; }
+    NSUInteger nargs = sig.numberOfArguments;
+    if ((int)nargs != L->nargs) { rl_hook_orig(token, frame, ret); return; }
     JSContext *c = tw.context; int family = hk.family;
-    NSMutableArray *args = [NSMutableArray array]; NSMutableArray *keep = [NSMutableArray array];
-    [args addObject:obj_to_js((__bridge id)(void *)RL_X(frame, 0), c)];
-    __block BOOL called = NO; NSMutableData *lastData = [NSMutableData dataWithLength:RL_FRAME]; uint8_t *last = lastData.mutableBytes; NSMutableData *lastStret = L->ret.kind == RL_INDIRECT ? [NSMutableData dataWithLength:L->ret.size] : nil;
+    JSGlobalContextRef context = c.JSGlobalContextRef;
+    __attribute__((objc_precise_lifetime)) JSValue *roots[14] = {nil};
+    JSValueRef args[14];
+    roots[0] = obj_to_js((__bridge id)(void *)RL_X(frame, 0), c);
+    args[0] = roots[0].JSValueRef;
+    __block NSMutableArray *keep;
+    __block struct { _Alignas(16) uint8_t last[RL_FRAME]; BOOL called; } state = {0};
+    NSMutableData *lastStret = L->ret.kind == RL_INDIRECT ? [NSMutableData dataWithLength:L->ret.size] : nil;
     const char *rt = skip_qualifiers(sig.methodReturnType);
-    JSValue *orig = [JSValue valueWithObject:^JSValue *(void) {
-        NSArray<JSValue *> *given = [JSContext currentArguments]; JSContext *cc = [JSContext currentContext];
-        uint8_t f2[RL_FRAME]; memcpy(f2, frame, RL_FRAME);
-        for (NSUInteger i = 0; i < given.count && i + 2 < sig.numberOfArguments; i++) {
-            const char *t = [sig getArgumentTypeAtIndex:i + 2]; uint8_t value[256] = {0};
-            if (L->arg[i + 2].size > sizeof value || !from_js(given[i], t, value, keep)) { fail(cc, @"orig: argument %lu (type %s) cannot be given from a script", (unsigned long)i + 1, t); return nil; }
-            arg_set(&L->arg[i + 2], f2, value, keep);
+    roots[1] = [JSValue valueWithObject:^JSValue *(void) {
+        JSContext *cc = [JSContext currentContext];
+        NSArray<JSValue *> *given = nargs > 2 ? [JSContext currentArguments] : nil;
+        NSUInteger count = MIN(given.count, nargs - 2);
+        if (count || lastStret) {
+            uint8_t f2[RL_FRAME]; memcpy(f2, frame, RL_FRAME);
+            if (count && !keep) keep = [NSMutableArray arrayWithCapacity:count];
+            for (NSUInteger i = 0; i < count; i++) {
+                const char *t = [sig getArgumentTypeAtIndex:i + 2]; uint8_t value[256] = {0};
+                if (L->arg[i + 2].size > sizeof value || !from_js(given[i], t, value, keep)) { fail(cc, @"orig: argument %lu (type %s) cannot be given from a script", (unsigned long)i + 1, t); return nil; }
+                arg_set(&L->arg[i + 2], f2, value, keep);
+            }
+            if (lastStret) RL_X(f2, 8) = (uint64_t)lastStret.mutableBytes;
+            rl_hook_orig(token, f2, state.last);
+        } else {
+            rl_hook_orig(token, frame, state.last);
         }
-        if (lastStret) RL_X(f2, 8) = (uint64_t)lastStret.mutableBytes;
-        [lastData self];                    // (the block keeps the buffer `last` points into)
-        rl_hook_orig(token, f2, last); called = YES;
-        uint8_t value[256] = {0}; ret_value(L, last, lastStret.bytes, value);
-        return *rt == 'v' ? [JSValue valueWithUndefinedInContext:cc] : to_js(rt, value, cc, 0);
+        state.called = YES;
+        if (*rt == 'v') return [JSValue valueWithUndefinedInContext:cc];
+        uint8_t value[256] = {0}; ret_value(L, state.last, lastStret.bytes, value);
+        return to_js(rt, value, cc, 0);
     } inContext:c];
-    [args addObject:orig];
-    for (NSUInteger i = 2; i < sig.numberOfArguments; i++) {
-        const char *t = [sig getArgumentTypeAtIndex:i]; uint8_t value[256] = {0};
+    args[1] = roots[1].JSValueRef;
+    for (NSUInteger i = 2; i < nargs; i++) {
+        uint8_t value[256] = {0};
         if (L->arg[i].size <= sizeof value) arg_get(&L->arg[i], frame, value);
-        [args addObject:to_js(t, value, c, 0)];
+        char type = L->arg[i].type;
+        if (type == 'B') args[i] = JSValueMakeBoolean(context, value[0] != 0);
+        else if (strchr("cislqCISLQfd", type)) args[i] = JSValueMakeNumber(context, num_get(type, value));
+        else {
+            if (!keep && (type == '@' || type == '*')) keep = [NSMutableArray arrayWithCapacity:nargs - 2];
+            roots[i] = to_js([sig getArgumentTypeAtIndex:i], value, c, 0);
+            args[i] = roots[i].JSValueRef;
+        }
     }
-    JSValue *result = [hk.fn callWithArguments:args];
-    if (c.exception) { rl_log(@"[JS %@] %@: %@", tw.identifier, hk.name, c.exception); c.exception = nil; result = nil; }
+    for (NSUInteger i = 0; i < nargs; i++) if (!args[i]) [NSException raise:NSInvalidArgumentException format:@"missing argument %lu for %@", (unsigned long)i, hk.name];
+    JSValueRef exception = NULL;
+    JSValueRef result = JSObjectCallAsFunction(context, (JSObjectRef)hk.fn.JSValueRef, NULL, nargs, args, &exception);
+    if (exception) c.exception = [JSValue valueWithJSValueRef:exception inContext:c];
+    if (c.exception) { rl_log(@"[JS %@] %@: %@", tw.identifier, hk.name, c.exception); c.exception = nil; result = NULL; }
     // No value from the script (it failed, or it forgot `return orig()`): what the original gave, calling it if needed.
-    if (*rt != 'v' && (!result || result.isUndefined)) {
-        if (!called) rl_hook_orig(token, frame, last), called = YES;
-        memcpy(ret, last, RL_FRAME); if (lastStret && RL_X(frame, 8)) memcpy((void *)RL_X(frame, 8), lastStret.bytes, L->ret.size);
+    if (*rt != 'v' && (!result || JSValueIsUndefined(context, result))) {
+        if (!state.called) rl_hook_orig(token, frame, state.last), state.called = YES;
+        memcpy(ret, state.last, RL_FRAME); if (lastStret && RL_X(frame, 8)) memcpy((void *)RL_X(frame, 8), lastStret.bytes, L->ret.size);
         return;
     }
-    if (*rt == 'v') { if (!result && !called) rl_hook_orig(token, frame, ret); return; }
+    if (*rt == 'v') { if (!result && !state.called) rl_hook_orig(token, frame, ret); return; }
     uint8_t value[256] = {0};
-    if (!from_js(result, rt, value, keep)) { rl_log(@"[JS %@] %@: the returned value does not fit the type %s", tw.identifier, hk.name, rt); if (!called) rl_hook_orig(token, frame, last); memcpy(ret, last, RL_FRAME); return; }
+    if (!keep && (*rt == '@' || *rt == '*')) keep = [NSMutableArray array];
+    if (!from_js([JSValue valueWithJSValueRef:result inContext:c], rt, value, keep)) { rl_log(@"[JS %@] %@: the returned value does not fit the type %s", tw.identifier, hk.name, rt); if (!state.called) rl_hook_orig(token, frame, state.last); memcpy(ret, state.last, RL_FRAME); return; }
     if (L->ret.kind == RL_INT) { memcpy(ret, value, 16);
         if (*rt == '@') { id o = (__bridge id)*(void **)value; if (o) { CFAutorelease(CFBridgingRetain(o)); if (family) CFRetain((__bridge CFTypeRef)o); } } }
     else if (L->ret.kind == RL_FP) for (int k = 0; k < L->ret.n; k++) memcpy(RL_Q(ret, k), value + k * L->ret.elem, L->ret.elem);
