@@ -210,3 +210,27 @@ void FractalCardChangePage(UIView *root, FractalCardPanel *panel,
         completion();
     }];
 }
+
+void FractalCardResizePage(UIView *root, FractalCardPanel *panel, FractalCardPage *page,
+                           void (^layout)(void), void (^alongside)(void), void (^completion)(void)) {
+    [root layoutIfNeeded];
+    CGRect current = panel.frame;
+    [UIView performWithoutAnimation:^{
+        layout();
+        [root layoutIfNeeded];
+        SetPageClipRect(page, current, root);
+    }];
+    CGRect destination = page.frame;
+    NSTimeInterval duration = UIAccessibilityIsReduceMotionEnabled() ? 0 : 0.30;
+    [UIView animateWithDuration:duration delay:0
+                        options:UIViewAnimationOptionCurveEaseInOut
+                     animations:^{
+        AnimatePageClip(page, current, destination, root, duration);
+        panel.frame = destination;
+        alongside();
+    } completion:^(BOOL finished) {
+        panel.frame = page.frame;
+        page.layer.mask = nil;
+        completion();
+    }];
+}

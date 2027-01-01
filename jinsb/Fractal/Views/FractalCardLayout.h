@@ -18,3 +18,6 @@ NSLayoutConstraint *FractalCardPageFit(UIView *host, UIStackView *contents);
 void FractalCardChangePage(UIView *root, FractalCardPanel *panel,
                            FractalCardPage *outgoing, FractalCardPage *incoming,
                            void (^completion)(void));
+
+void FractalCardResizePage(UIView *root, FractalCardPanel *panel, FractalCardPage *page,
+                           void (^layout)(void), void (^alongside)(void), void (^completion)(void));

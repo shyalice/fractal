@@ -43,6 +43,7 @@
 @interface FractalAppsViewController () <UITableViewDataSource, UITableViewDelegate>
 @property (nonatomic) FractalPalette palette;
 @property (nonatomic) FractalAppCatalog *catalog;
+@property (nonatomic) NSDictionary<NSString *, NSNumber *> *rowByBundleIdentifier;
 @property (nonatomic, copy) void (^onInject)(FractalApp *, NSArray<NSString *> *, void (^done)(BOOL success, NSString *message));
 @property (nonatomic) UIControl *dimming;
 @property (nonatomic) FractalCardPanel *panel;
@@ -60,11 +61,13 @@
 @property (nonatomic) UILabel *detailBundle;
 @property (nonatomic) UILabel *detailEmpty;
 @property (nonatomic) NSMutableArray<UIStackView *> *tweakRows;
+@property (nonatomic) UIStackView *loadingView;
 @property (nonatomic) UILabel *loadingLabel;
 @property (nonatomic) UIActivityIndicatorView *loadingIndicator;
 @property (nonatomic) NSLayoutConstraint *pageHeightConstraint;
 @property (nonatomic) NSMutableSet<NSNumber *> *injectingApps;
-@property (nonatomic) BOOL needsPanelSync;
+@property (nonatomic) FractalAppCatalog *pendingCatalog;
+@property (nonatomic) BOOL pendingCatalogAnimated;
 @property (nonatomic) BOOL opened;
 @property (nonatomic) BOOL transitioning;
 @property (nonatomic) BOOL closing;
@@ -77,7 +80,7 @@
     self = [super initWithNibName:nil bundle:nil];
     if (self) {
         _palette = palette;
-        _catalog = catalog;
+        [self replaceCatalog:catalog];
         _onInject = [onInject copy];
         self.modalPresentationStyle = UIModalPresentationOverFullScreen;
         self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
@@ -138,19 +141,29 @@
                                            green:((hex >> 8) & 255) / 255.0 blue:(hex & 255) / 255.0 alpha:1];
 }
 
-- (void)setIcon:(UIImage *)icon forBundleIdentifier:(NSString *)bundleIdentifier {
-    if (!icon || !bundleIdentifier.length) return;
-    for (NSUInteger index = 0; index < self.catalog.apps.count; index++) {
-        FractalApp *app = self.catalog.apps[index];
-        if (![app.bundleIdentifier isEqualToString:bundleIdentifier]) continue;
-        app.icon = icon;
-        NSIndexPath *path = [NSIndexPath indexPathForRow:(NSInteger)index inSection:0];
-        FractalAppCell *cell = (FractalAppCell *)[self.appsPage cellForRowAtIndexPath:path];
-        if (cell.appRow) [self configureRow:cell.appRow atIndex:index];
-        if ([self.selectedApp.bundleIdentifier isEqualToString:bundleIdentifier] && self.detailIcon) {
-            [self configureIcon:self.detailIcon app:app size:44];
+- (void)replaceCatalog:(FractalAppCatalog *)catalog {
+    NSMutableDictionary<NSString *, NSNumber *> *rows = [NSMutableDictionary dictionaryWithCapacity:catalog.apps.count];
+    [catalog.apps enumerateObjectsUsingBlock:^(FractalApp *app, NSUInteger index, BOOL *stop) {
+        NSString *identifier = app.bundleIdentifier;
+        if (identifier.length && !rows[identifier]) {
+            rows[identifier] = @(index);
         }
-        break;
+    }];
+    self.catalog = catalog;
+    self.rowByBundleIdentifier = rows;
+}
+
+- (void)setIcon:(UIImage *)icon forApp:(FractalApp *)app {
+    if (self.closing || !icon || !app.bundleIdentifier.length) return;
+    app.icon = icon;
+    NSNumber *row = self.rowByBundleIdentifier[app.bundleIdentifier];
+    if (row && self.catalog.apps[row.unsignedIntegerValue] == app) {
+        NSIndexPath *path = [NSIndexPath indexPathForRow:row.integerValue inSection:0];
+        FractalAppCell *cell = (FractalAppCell *)[self.appsPage cellForRowAtIndexPath:path];
+        if (cell.appRow) [self configureIcon:cell.appRow.icon app:app size:38];
+    }
+    if (self.selectedApp == app && self.detailIcon) {
+        [self configureIcon:self.detailIcon app:app size:44];
     }
 }
 
@@ -230,6 +243,7 @@
     self.loadingIndicator = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
     self.loadingIndicator.color = [UIColor.whiteColor colorWithAlphaComponent:0.78];
     UIStackView *loading = [[UIStackView alloc] initWithArrangedSubviews:@[self.loadingIndicator, self.loadingLabel]];
+    self.loadingView = loading;
     loading.axis = UILayoutConstraintAxisVertical;
     loading.alignment = UIStackViewAlignmentCenter;
     loading.spacing = 10;
@@ -244,41 +258,71 @@
     if (waiting) [self.loadingIndicator startAnimating]; else [self.loadingIndicator stopAnimating];
     self.loadingIndicator.hidden = !waiting;
     loading.hidden = self.catalog.apps.count != 0;
+    self.appsPage.hidden = !self.catalog.apps.count;
+}
+
+- (void)applyPendingCatalog {
+    FractalAppCatalog *catalog = self.pendingCatalog;
+    BOOL animated = self.pendingCatalogAnimated;
+    self.pendingCatalog = nil;
+    if (catalog) [self setCatalog:catalog animated:animated];
 }
 
 - (void)setCatalog:(FractalAppCatalog *)catalog animated:(BOOL)animated {
     if (!catalog) return;
-    void (^apply)(void) = ^{
-        self.catalog = catalog;
-        self.pageHeightConstraint.constant = catalog.apps.count ? 6 + 68 * catalog.apps.count : 150;
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self setCatalog:catalog animated:animated]; });
+        return;
+    }
+    if (self.closing) return;
+    if (!self.isViewLoaded) {
+        [self replaceCatalog:catalog];
+        return;
+    }
+    if (self.transitioning) {
+        self.pendingCatalog = catalog;
+        self.pendingCatalogAnimated = animated;
+        return;
+    }
+
+    BOOL hasApps = catalog.apps.count > 0;
+    BOOL revealList = animated && self.opened && self.activeCard == self.listCard &&
+        !self.loadingView.hidden && hasApps && !UIAccessibilityIsReduceMotionEnabled();
+    void (^update)(void) = ^{
+        [self replaceCatalog:catalog];
+        self.pageHeightConstraint.constant = hasApps ? 6 + 68 * catalog.apps.count : 150;
+        self.appsPage.alpha = revealList ? 0 : 1;
+        self.appsPage.hidden = !hasApps;
         [self.appsPage reloadData];
-        [self.view layoutIfNeeded];
-        self.needsPanelSync = YES;
-        if (self.transitioning) {
-            CGRect target = self.activeCard.frame;
-            [UIView animateWithDuration:0.20 delay:0
-                                options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
-                             animations:^{
-                self.panel.frame = target;
-            } completion:nil];
-        } else {
-            self.panel.frame = self.activeCard.frame;
-            self.needsPanelSync = NO;
-        }
-        BOOL waiting = catalog.apps.count == 0 && g_rl_ready;
-        self.loadingLabel.text = catalog.apps.count ? @"" : waiting ? @"Loading apps…" : @"No apps with tweaks found";
-        self.loadingIndicator.hidden = !waiting;
-        if (waiting) [self.loadingIndicator startAnimating]; else [self.loadingIndicator stopAnimating];
-        UIView *loadingView = self.loadingLabel.superview;
-        loadingView.hidden = catalog.apps.count != 0;
-        if (animated && catalog.apps.count) {
-            self.appsPage.alpha = 0;
-            [UIView animateWithDuration:0.28 animations:^{ self.appsPage.alpha = 1; }];
-        } else {
-            self.appsPage.alpha = 1;
-        }
     };
-    if (NSThread.isMainThread) apply(); else dispatch_async(dispatch_get_main_queue(), apply);
+    void (^finish)(void) = ^{
+        [self.loadingIndicator stopAnimating];
+        self.loadingIndicator.hidden = YES;
+        self.loadingLabel.text = hasApps ? @"" : @"No apps found";
+        self.loadingView.hidden = hasApps;
+        self.loadingView.alpha = 1;
+        self.appsPage.userInteractionEnabled = YES;
+    };
+
+    if (!revealList) {
+        [UIView performWithoutAnimation:^{
+            update();
+            finish();
+            [self.view layoutIfNeeded];
+        }];
+        return;
+    }
+
+    self.transitioning = YES;
+    self.appsPage.userInteractionEnabled = NO;
+    FractalCardResizePage(self.view, self.panel, self.listCard, update, ^{
+        self.loadingView.alpha = 0;
+        self.appsPage.alpha = 1;
+    }, ^{
+        finish();
+        self.transitioning = NO;
+        [self applyPendingCatalog];
+    });
 }
 
 - (FractalAppRowView *)appRow:(FractalApp *)app index:(NSUInteger)index {
@@ -543,6 +587,7 @@
             [self.detailPage flashScrollIndicators];
         }
         UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, destination.heading);
+        [self applyPendingCatalog];
     });
 }
 
@@ -638,8 +683,8 @@
             self.transitioning = NO;
             [self.view layoutIfNeeded];
             self.panel.frame = self.activeCard.frame;
-            self.needsPanelSync = NO;
             UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, self.activeCard.heading);
+            [self applyPendingCatalog];
         }
     }];
 }

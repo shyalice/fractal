@@ -7,5 +7,5 @@
 - (instancetype)initWithPalette:(FractalPalette)palette catalog:(FractalAppCatalog *)catalog
                        onInject:(void (^)(FractalApp *app, NSArray<NSString *> *enabledTweaks, void (^done)(BOOL success, NSString *message)))onInject;
 - (void)setCatalog:(FractalAppCatalog *)catalog animated:(BOOL)animated;
-- (void)setIcon:(UIImage *)icon forBundleIdentifier:(NSString *)bundleIdentifier;
+- (void)setIcon:(UIImage *)icon forApp:(FractalApp *)app;
 @end
