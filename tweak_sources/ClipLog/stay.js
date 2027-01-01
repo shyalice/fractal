@@ -1,7 +1,8 @@
 // ClipLog as a script that lives in SpringBoard and needs jinsb no more (jinsb/Resident.m). Tweak.x is the same tweak inside
 // jinsb: it takes over where SpringBoard may not write into jinsb's folder. Both keep the same list: Library/ClipLog of jinsb,
 // history.plist and one file per image.
-const app = () => cls("UIApplication").sharedApplication(), files = cls("NSFileManager").defaultManager(), home = () => String(pref("_documents")).replace(/\/Documents$/, "/Library/ClipLog"), TAG = 0x434C47; let folder = home();
+let application = null;
+const app = () => application || (application = cls("UIApplication").sharedApplication()), files = cls("NSFileManager").defaultManager(), home = () => String(pref("_documents")).replace(/\/Documents$/, "/Library/ClipLog"), TAG = 0x434C47; let folder = home();
 if (!files.createDirectoryAtPath_withIntermediateDirectories_attributes_error_(folder, true, null, null) || !files.isWritableFileAtPath_(folder)) throw new Error("the folder of the list cannot be written from here");
 const safe = (what, fn) => { try { return fn(); } catch (e) { log(what + ": " + e); } };
 
@@ -316,16 +317,14 @@ const Panel = newClass("JinsbClipLogPanel", "UIView", {
     return cls("UISwipeActionsConfiguration").configurationWithActions_([A.contextualActionWithStyle_title_handler_(1, "Delete", remove), A.contextualActionWithStyle_title_handler_(0, section ? "★" : "☆", star)]);
   }],
   "gestureRecognizerShouldBegin:": ["B24@0:8@16", (self, orig, g) => safe("swipe", () => {
-    const info = swipeInfo(g); if (!info) return true;
-    if (open || !swipeMode || !info.up) return false;
+    const info = swipeInfo(g); if (!info) return info === null;
     const point = g.locationInView_(info.view);
     if (swipeMode !== "On the keyboard") return edgePoint(info, point);
     const p = info.view.convertPoint_toCoordinateSpace_(point, info.screen.fixedCoordinateSpace());
     return !!app().systemUIScenesCoordinator().inputUISceneController().pointInScreenFixedCoordinateSpace_isInsideKeyboardContentOnDisplay_(p, info.screen.displayIdentity());
   }) === true],
   "gestureRecognizer:shouldReceiveTouch:": ["B32@0:8@16@24", (self, orig, g, touch) => safe("touch", () => {
-    const info = swipeInfo(g); if (!info) return true;
-    if (open || !swipeMode || !info.up) return false;
+    const info = swipeInfo(g); if (!info) return info === null;
     const point = touch.locationInView_(info.view);
     if (swipeMode !== "On the keyboard") return edgePoint(info, point);
     const p = info.view.convertPoint_toCoordinateSpace_(point, info.screen.fixedCoordinateSpace());
@@ -336,9 +335,15 @@ const Panel = newClass("JinsbClipLogPanel", "UIView", {
 // Both keyboard and edge swipes use the system gesture window, above the foreground app and its keyboard.
 let swipes = null, swipeMode = null;
 function swipeInfo(g) {
-  const name = /^cl(\d+)$/.exec(g.name() || ""); if (!name) return null;
-  const i = Number(name[1]), o = orientation(), screen = cls("UIScreen").screens()[i >> 2] || cls("UIScreen").mainScreen();
-  return { screen, view: g.view(), o, up: i % 4 === [0, 0, 1, 3, 2][o] };
+  let i = swipes ? swipes.indexOf(g) : -1;
+  if (i < 0) {
+    const name = /^cl(\d+)$/.exec(g.name() || ""); if (!name) return null;
+    i = Number(name[1]);
+  }
+  if (open || !swipeMode) return false;
+  const o = orientation(); if (i % 4 !== [0, 0, 1, 3, 2][o]) return false;
+  const screen = cls("UIScreen").screens()[i >> 2] || cls("UIScreen").mainScreen();
+  return { screen, view: g.view(), o };
 }
 function edgePoint(info, point) {
   const space = info.screen.fixedCoordinateSpace(), [ox, oy, W, H] = space.bounds(), p = info.view.convertPoint_toCoordinateSpace_(point, space);
