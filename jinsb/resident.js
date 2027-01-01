@@ -510,8 +510,18 @@ function always(tweak, cname, sname, one) {
   if (bad) { say(tweak.id, 'always: ' + (f ? f.title : cname + ' ' + sname) + ' ' + bad); return () => {}; }
   const rec = record(f), x = { tweak, imp, wanted: true }; rec.fixed.push(x); refresh(rec); return on => { if (x.wanted === !!on) return; x.wanted = !!on; refresh(rec); };
 }
+const viewTests = new Map();
+let viewFormat, viewPath;
 function views(cname) {                          // the views of that class in the windows, level by level: iOS does the walking
-  const c = CLASS(cname); if (!c) return []; const list = [], arg = mo(CLASS('NSArray'), 'arrayWithObject:', c), format = keep('self isKindOfClass: %@'), test = mo(CLASS('NSPredicate'), 'predicateWithFormat:argumentArray:', format.p, arg.p), path = keep('@unionOfArrays.subviews');
+  const c = CLASS(cname); if (!c) return [];
+  let test = viewTests.get(c);
+  if (!test) {
+    viewFormat = viewFormat || keep('self isKindOfClass: %@');
+    const arg = mo(CLASS('NSArray'), 'arrayWithObject:', c);
+    test = mo(CLASS('NSPredicate'), 'predicateWithFormat:argumentArray:', viewFormat.p, arg.p);
+    if (test.p && viewTests.size < 128) viewTests.set(c, test);
+  }
+  const list = [], path = viewPath || (viewPath = keep('@unionOfArrays.subviews'));
   let level = mo(CLASS('UIWindow'), 'allWindowsIncludingInternalWindows:onlyVisibleWindows:', 1n, 0n);
   for (let depth = 0; depth < 60 && level.p && m(level.p, 'count') && list.length < 512; depth++) { const hit = mo(level.p, 'filteredArrayUsingPredicate:', test.p), n = Number(m(hit.p, 'count')); for (let i = 0; i < n && list.length < 512; i++) list.push(wrap(nativeAt(m(hit.p, 'objectAtIndex:', BigInt(i))))); level = mo(level.p, 'valueForKeyPath:', path.p); if (!hit.inv) break; }
   return list;
