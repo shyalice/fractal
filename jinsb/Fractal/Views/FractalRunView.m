@@ -701,6 +701,10 @@ static NSString *const FractalLogCellIdentifier = @"FractalLogCell";
     [self updateLogEdges];
 }
 
+- (void)setKeepsRunning:(BOOL)keepRunning {
+    self.readyStatus.text = keepRunning ? @"Injected" : @"Keep app open";
+}
+
 - (void)setPreviewComplete:(BOOL)complete animated:(BOOL)animated {
     self.previewComplete = complete;
     if (!complete) self.helix.animating = self.isActive;

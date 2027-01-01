@@ -17,6 +17,6 @@ BOOL script_is_loaded(NSString *identifier);          // started in this run, on
 void script_set_runtime_stopped(BOOL stopped);
 void script_deactivate_all(void);
 BOOL script_reload_all(void);
-void script_kill_all(void);
+BOOL script_kill_all(void);
 // Runs a line of JavaScript in a scratch tweak named "console" (dev command "js") and returns the result as text.
 NSString *script_eval(NSString *code);

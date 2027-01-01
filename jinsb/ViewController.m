@@ -19,13 +19,13 @@
 #include <mach/mach.h>
 #include <objc/message.h>
 #include <pthread.h>
+#include <stdlib.h>
 
 extern int inject_bootstrap(void);
 extern int g_inj_local;
 extern int inject_local(void);
 extern int g_inj_ready;
 extern void rl_selftest(void);
-extern void schedule_hook_teardown(void);
 extern void respring_present(UIViewController *host);
 
 static NSString *const kInjectOnLaunch = @"injectOnLaunch";
@@ -157,7 +157,7 @@ void inject_in_background_until(double latest, void (^done)(NSString *why)) {
         prefs_keep_copy();
         MainViewController *controller = MainViewController.shared;
         if (g_rl_ready) {
-            if (done) done(nil);
+            if (done) done(controller.needsRelaunch ? T(@"Reopen Fractal before starting tweaks again.") : nil);
             return;
         }
         if (pref_on(kUnsettled) && !controller.busy) {
@@ -202,21 +202,12 @@ void kill_in_background(void (^done)(NSString *why)) {
             if (done) done(T(@"Fractal is busy. Wait for the current operation to finish."));
             return;
         }
-        void (^kill)(void) = ^{
-            dispatch_async(rl_tweak_queue(), ^{
-                script_kill_all();
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    [controller runtimeWasKilled];
-                    if (done) done(nil);
-                });
-            });
-        };
         if (g_rl_ready) {
-            kill();
+            [controller stopRuntimeWithCompletion:done];
         } else {
             inject_in_background(^(NSString *why) {
                 if (why.length) { if (done) done(why); return; }
-                kill();
+                [controller stopRuntimeWithCompletion:done];
             });
         }
     });
@@ -267,7 +258,6 @@ void kill_in_background(void (^done)(NSString *why)) {
 @property (nonatomic) BOOL cardOpen;
 @property (nonatomic) BOOL stopped;
 @property (nonatomic) BOOL stopping;
-@property (nonatomic, copy) NSDictionary<NSString *, NSString *> *appliedTweakState;
 @property (nonatomic, copy) void (^completionAfterInject)(void);
 @end
 
@@ -276,6 +266,7 @@ void kill_in_background(void (^done)(NSString *why)) {
 + (instancetype)shared { static MainViewController *controller; static dispatch_once_t once; dispatch_once(&once, ^{ controller = [self new]; }); return controller; }
 - (void)injectThen:(void (^)(void))done { self.completionAfterInject = done; [self inject]; }
 - (BOOL)busy { return self.isInjectionBusy; }
+- (BOOL)needsRelaunch { return self.stopping || self.stopped; }
 
 static void run_cleanup_in_background(dispatch_block_t work) {
     UIApplication *app = UIApplication.sharedApplication;
@@ -417,7 +408,7 @@ static void run_cleanup_in_background(dispatch_block_t work) {
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
-    keep_still_here();
+    if (!self.needsRelaunch) keep_still_here();
     self.homeVisible = YES;
     [self updateLogActivity];
 }
@@ -441,6 +432,7 @@ static void run_cleanup_in_background(dispatch_block_t work) {
 }
 
 - (void)updateLogActivity {
+    [self.runView setKeepsRunning:keep_is_on(kKeepRunning)];
     BOOL active = self.isRunning && !self.sceneInactive && (self.homeVisible || self.cardOpen);
     if (active && !self.runView.active) [self appendCurrentLogLines];
     self.runView.active = active;
@@ -695,11 +687,6 @@ static void run_cleanup_in_background(dispatch_block_t work) {
 
 - (void)startInjection {
     if (self.cardOpen || self.isRunning || self.isInjectionBusy) return;
-    [self beginFreshSession];
-    self.running = YES;
-    [self updateRefreshVisibility];
-    [self updateLogActions];
-    [self animateLayoutOver:0.49];
     [self inject];
 }
 
@@ -716,7 +703,7 @@ static void run_cleanup_in_background(dispatch_block_t work) {
     if (self.cardOpen || self.isInjectionBusy) return;
     if (g_rl_ready) {
         if (self.stopped) {
-            [self resumeStoppedRuntime];
+            [self promptForRelaunch];
             return;
         }
         [self appendCurrentLogLines];
@@ -756,7 +743,8 @@ static void run_cleanup_in_background(dispatch_block_t work) {
             keep_injected();
             if ([NSProcessInfo.processInfo.arguments containsObject:@"selftest"]) rl_selftest();
             app_log("=== ready ===");
-            rl_log(@"Keep this app open in the background: closing it or a respring removes the tweaks.");
+            if (keep_is_on(kKeepRunning)) rl_log(@"Injected");
+            else rl_log(@"Keep this app open in the background: closing it or a respring removes the tweaks.");
         } else {
             app_log("[INJ] RESULT: bootstrap failed");
         }
@@ -770,7 +758,6 @@ static void run_cleanup_in_background(dispatch_block_t work) {
                 UIApplication.sharedApplication.idleTimerDisabled = NO;
             } else {
                 [self.runView setPreviewComplete:YES animated:YES];
-                self.appliedTweakState = [self currentTweakState];
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
                     settled();
                 });
@@ -790,34 +777,10 @@ static void run_cleanup_in_background(dispatch_block_t work) {
     });
 }
 
-- (NSDictionary<NSString *, NSString *> *)currentTweakState {
-    NSMutableDictionary *state = [NSMutableDictionary dictionary];
-    for (NSString *name in rl_tweak_names()) state[name] = [NSString stringWithFormat:@"%d", rl_tweak_on(name)];
-    for (NSDictionary *package in sources_installed()) {
-        NSString *identifier = package[@"id"];
-        if ([identifier isKindOfClass:NSString.class] && identifier.length) {
-            state[identifier] = [NSString stringWithFormat:@"%d|%@", rl_tweak_on(identifier), package[@"version"] ?: @""];
-        }
-    }
-    return state;
-}
-
 - (void)beginFreshSession {
     [self clearSessionLogState];
     [self.runView setPreviewComplete:NO animated:NO];
     [self updateLogActions];
-}
-
-- (void)runtimeWasKilled {
-    self.injectionBusy = NO;
-    self.running = NO;
-    self.stopped = YES;
-    self.appliedTweakState = nil;
-    UIApplication.sharedApplication.idleTimerDisabled = NO;
-    [self clearSessionLogState];
-    [self updateRefreshVisibility];
-    [self updateLogActions];
-    [self animateLayoutOver:0.28];
 }
 
 - (void)clearSessionLogState {
@@ -829,66 +792,55 @@ static void run_cleanup_in_background(dispatch_block_t work) {
     [self updateLogActions];
 }
 
-- (void)resumeStoppedRuntime {
-    if (self.cardOpen || self.injectionBusy || !g_rl_ready) return;
-    self.injectionBusy = YES;
-    self.startButton.enabled = NO;
-    app_log("[INJ] resuming stopped tweak runtime");
-    dispatch_async(rl_tweak_queue(), ^{
-        BOOL ok = script_reload_all();
-        dispatch_async(dispatch_get_main_queue(), ^{
-            self.injectionBusy = NO;
-            self.startButton.enabled = YES;
-            self.startButton.accessibilityValue = nil;
-            self.running = YES;
-            self.stopped = NO;
-            if (ok) self.appliedTweakState = [self currentTweakState];
-            else app_log("[INJ] resume completed with tweak errors");
-            [self.runView setPreviewComplete:YES animated:YES];
-            app_log("[INJ] stopped tweak runtime resumed");
-            [self appendCurrentLogLines];
-            [self updateRefreshVisibility];
-            [self animateLayoutOver:0.28];
-            void (^done)(void) = self.completionAfterInject;
-            self.completionAfterInject = nil;
-            if (done) done();
-        });
-    });
+- (void)promptForRelaunch {
+    if (!self.view.window || self.presentedViewController || self.tabBarController.presentedViewController) return;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:T(@"Restart Fractal")
+                                                                   message:T(@"Close Fractal, then reopen it and tap Start to start a new tweak session.")
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:T(@"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:T(@"Close Fractal") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        app_log("[INJ] closing Fractal after Stop");
+        dispatch_async(gLogIO, ^{ exit(EXIT_SUCCESS); });
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)stopInjection {
-    if (self.cardOpen || self.injectionBusy || !g_rl_ready) return;
+    if (!self.cardOpen) [self stopRuntimeWithCompletion:nil];
+}
+
+- (void)stopRuntimeWithCompletion:(void (^)(NSString *why))done {
+    if (self.isInjectionBusy || !g_rl_ready) {
+        if (done) done(T(@"Fractal cannot stop the tweak session right now."));
+        return;
+    }
+    if (self.stopped) {
+        if (done) done(nil);
+        return;
+    }
     self.injectionBusy = YES;
     self.stopping = YES;
     self.startButton.enabled = NO;
-    keep_stopping();
-    app_log("[INJ] stopping: restoring tweak state");
+    [self updateRefreshVisibility];
+    app_log("[INJ] stopping: unloading tweak runtimes");
     run_cleanup_in_background(^{
-        script_set_runtime_stopped(YES);
-        script_deactivate_all();
-        BOOL targetAlive = inj_target_alive();
-        BOOL stopped = !targetAlive;
-        if (targetAlive) {
-            app_log("[INJ] tweak state restored; removing hooks");
-            stopped = rl_hooks_remove_all();
-        }
+        keep_stopping();
+        BOOL stopped = script_kill_all();
         if (stopped) rl_stop_keepalive();
-        if (!targetAlive) app_log("[INJ] SpringBoard already ended; stopped local timers");
-        else app_log(stopped ? "[INJ] stop cleanup complete" : "[INJ] stop incomplete: tap Stop to retry");
+        app_log(stopped ? "[INJ] stop complete; reopen Fractal to start again" : "[INJ] stop incomplete: tap Stop to retry");
         dispatch_async(dispatch_get_main_queue(), ^{
             self.injectionBusy = NO;
-            self.stopping = NO;
+            self.stopping = !stopped;
             self.startButton.enabled = YES;
             if (stopped) {
                 self.running = NO;
                 self.stopped = YES;
-                self.appliedTweakState = [self currentTweakState];
                 UIApplication.sharedApplication.idleTimerDisabled = NO;
-                [self.runView setPreviewComplete:YES animated:YES];
             }
             [self appendCurrentLogLines];
             [self updateRefreshVisibility];
             [self animateLayoutOver:0.34];
+            if (done) done(stopped ? nil : T(@"Cleanup is still pending. Try Stop again."));
         });
     });
 }
@@ -897,10 +849,10 @@ static void run_cleanup_in_background(dispatch_block_t work) {
     // Refresh is an explicit runtime recovery/reload action, not only a dirty
     // indicator. Source tweaks can change live, but a user may still need to
     // rebuild the active hook/runtime state at any time.
-    self.refreshItem.enabled = self.isRunning && !self.isInjectionBusy && g_rl_ready;
+    self.refreshItem.enabled = self.isRunning && !self.isInjectionBusy && !self.stopping && g_rl_ready;
     NSArray<UIBarButtonItem *> *items = self.isRunning ? @[self.settingsItem, self.refreshItem] : @[self.settingsItem];
     [self.settingsBar.topItem setRightBarButtonItems:items animated:!UIAccessibilityIsReduceMotionEnabled()];
-    self.appsItem.enabled = self.isRunning && !self.isInjectionBusy && g_rl_ready;
+    self.appsItem.enabled = self.refreshItem.enabled;
 }
 
 - (void)sourcesDidChange:(NSNotification *)notification {
@@ -908,14 +860,15 @@ static void run_cleanup_in_background(dispatch_block_t work) {
 }
 
 - (void)refreshPreview {
-    if (self.cardOpen || !self.isRunning || self.injectionBusy || !g_rl_ready) return;
-    self.refreshItem.enabled = NO;
+    if (self.cardOpen || !self.isRunning || self.injectionBusy || self.stopping || !g_rl_ready) return;
+    self.injectionBusy = YES;
+    [self updateRefreshVisibility];
     app_log("[INJ] refreshing changed tweak state and active hooks");
     dispatch_async(rl_tweak_queue(), ^{
         BOOL ok = script_reload_all();
         dispatch_async(dispatch_get_main_queue(), ^{
+            self.injectionBusy = NO;
             app_log(ok ? "[INJ] refresh complete" : "[INJ] refresh completed with tweak errors");
-            if (ok) self.appliedTweakState = [self currentTweakState];
             [self appendCurrentLogLines];
             [self updateRefreshVisibility];
         });
