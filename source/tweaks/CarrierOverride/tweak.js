@@ -4,6 +4,19 @@
 let primaryEntry = null, secondaryEntry = null;
 let cached = new WeakMap();
 let live = false;
+const files = cls("NSFileManager").defaultManager();
+const oldArchive = "/private/var/mobile/Library/SpringBoard/StatusBarOverrides.archive";
+
+function purgeOldArchive() {
+  if (!pref("purgeArchive")) return;
+  try {
+    const existed = files.fileExistsAtPath_(oldArchive);
+    const removed = !existed || files.removeItemAtPath_error_(oldArchive, null);
+    log("[CarrierOverride] force archive delete: existed=" + existed + " removed=" + removed + " path=" + oldArchive);
+  } catch (e) {
+    log("[CarrierOverride] force archive delete failed: " + e);
+  }
+}
 
 function nameFor(base) {
   return base || null;
@@ -74,5 +87,6 @@ hook("STMutableStatusBarData", "setSecondaryCellularEntry:", (self, orig, entry)
 });
 
 configure();
-onPrefs(() => configure());
-onSwitch(on => configure(!!on));
+purgeOldArchive();
+onPrefs(() => { configure(); purgeOldArchive(); });
+onSwitch(on => { configure(!!on); purgeOldArchive(); });
