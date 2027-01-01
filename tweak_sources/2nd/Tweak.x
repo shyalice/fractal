@@ -11,6 +11,8 @@ static CGFloat timeWeight = 0.3;         // UIFontWeightSemibold
 // Weak references to time views for refresh
 static NSHashTable *trackedTimeViews = nil;
 static NSString *lastPlain = nil;   // last rendered text; skip redundant relayout
+static BOOL secondsShown = NO;
+static long long lastBucket = -1;
 
 #ifdef RL_TWEAK_H
 // jinsb: the settings are edited in the app's "Tweaks" tab and read here before every rebuild of the string.
@@ -27,6 +29,8 @@ static void loadSettings(void) {
         case 3: timeWeight = UIFontWeightBold; break;
         default: timeWeight = UIFontWeightSemibold; break;
     }
+    secondsShown = [hour rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"sSA"]].location != NSNotFound ||
+                   [date rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"sSA"]].location != NSNotFound;
 }
 #else
 static void loadSettings(void) {}
@@ -65,6 +69,11 @@ static void refreshTrackedViews(void) {
 
 // Ticks every second but only rebuilds/relayouts when the minute string actually changes.
 static void tickRefresh(void) {
+    loadSettings();
+    NSTimeInterval timestamp = [NSDate date].timeIntervalSince1970;
+    long long bucket = (long long)floor(timestamp / (secondsShown ? 1.0 : 60.0));
+    if (lastPlain && bucket == lastBucket) return;
+    lastBucket = bucket;
     NSString *nowPlain = buildTimeString().string;
     if (lastPlain && [nowPlain isEqualToString:lastPlain]) return;
     lastPlain = nowPlain;
@@ -160,6 +169,6 @@ static BOOL isClock(NSString *text) {
         startRefreshTimer();
     });
 #ifdef RL_TWEAK_H
-    rl_pref_changed("2nd", ^{ lastPlain = nil; tickRefresh(); });
+    rl_pref_changed("2nd", ^{ lastPlain = nil; lastBucket = -1; tickRefresh(); });
 #endif
 }
