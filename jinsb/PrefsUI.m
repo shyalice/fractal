@@ -6,7 +6,6 @@
 #import "Script.h"
 #import "AppInject.h"
 #import "Resident.h"
-#import "StatusBarOverride.h"
 
 // ---------------- one tweak's settings ----------------
 @interface TweakPrefsViewController () <UITextFieldDelegate>
@@ -79,36 +78,6 @@ static NSString *number_text(double v, double step) {       // as many decimals 
             a.state = [option isEqualToString:now] ? UIMenuElementStateOn : UIMenuElementStateOff; [items addObject:a]; }
         button.menu = [UIMenu menuWithChildren:items]; button.showsMenuAsPrimaryAction = YES; button.changesSelectionAsPrimaryAction = YES;
         [button sizeToFit]; CGRect f = button.frame; f.size.width = MIN(MAX(f.size.width, 60), 220); f.size.height = 36; button.frame = f;
-        cell.accessoryView = button;
-    } else if (kind == PrefAction) {
-        // Action rows have no preference value to display. Keep the title on
-        // the actual control; otherwise the cell's default textLabel makes a
-        // non-interactive-looking duplicate while the accessory may collapse
-        // to zero width.
-        cell.textLabel.text = nil;
-        NSString *action = r[@"action"];
-        UIButtonConfiguration *conf = [UIButtonConfiguration grayButtonConfiguration]; conf.cornerStyle = UIButtonConfigurationCornerStyleCapsule; conf.title = T(r[@"title"]);
-        UIButton *button = [UIButton buttonWithConfiguration:conf primaryAction:nil];
-        [button sizeToFit]; CGRect buttonFrame = button.frame; buttonFrame.size.width = MIN(MAX(buttonFrame.size.width, 120), 240); buttonFrame.size.height = 36; button.frame = buttonFrame;
-        __weak UIButton *weakButton = button;
-        [button addAction:[UIAction actionWithHandler:^(UIAction *a) {
-            [me.view endEditing:YES];
-            if (![action isEqualToString:@"carrier.override.apply"] && ![action isEqualToString:@"carrier.override.reset"]) return;
-            NSString *primary = [prefs_get(tweak, @"primary") description], *secondary = [prefs_get(tweak, @"secondary") description];
-            BOOL reset = [action isEqualToString:@"carrier.override.reset"];
-            weakButton.enabled = NO;
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                NSString *error = nil; BOOL ok = reset ? statusbar_carrier_reset(&error) : statusbar_carrier_apply(primary, secondary, &error);
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    weakButton.enabled = YES;
-                    if (ok && reset) { prefs_set(tweak, @"primary", nil); prefs_set(tweak, @"secondary", nil); [me.tableView reloadData]; }
-                    NSString *title = ok ? T(@"Done") : T(@"Could not apply");
-                    NSString *message = ok ? (reset ? T(@"The original carrier archive was restored. Respring to show stock names.") : T(@"The carrier archive was saved. Respring to show the new names.")) : (error ?: T(@"The file operation failed."));
-                    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
-                    [alert addAction:[UIAlertAction actionWithTitle:T(@"OK") style:UIAlertActionStyleCancel handler:nil]]; [me presentViewController:alert animated:YES completion:nil];
-                });
-            });
-        }] forControlEvents:UIControlEventTouchUpInside];
         cell.accessoryView = button;
     }
     return cell;

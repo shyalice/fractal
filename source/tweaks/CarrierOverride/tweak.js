@@ -1,6 +1,6 @@
 // Carrier Override: live cellular-entry hooks, never generic status-bar text.
-// Persistent mode is handled by the app-side archive API and is independent
-// of this live path. No generic clock/status text view is touched.
+// No archive or persistent system-file write is used. No generic clock/status
+// text view is touched.
 let primaryEntry = null, secondaryEntry = null;
 let cached = new WeakMap();
 let live = false;
@@ -45,7 +45,7 @@ function repaint() {
   }
 }
 function configure(enabled) {
-  live = enabled === false ? false : (pref("mode") || "Live") === "Live";
+  live = enabled !== false;
   if (!live) { primaryEntry = null; secondaryEntry = null; cached = new WeakMap(); return; }
   cached = new WeakMap();
   if (primaryEntry) primaryEntry.base = pref("primary") || "";
