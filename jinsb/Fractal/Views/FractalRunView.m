@@ -1272,6 +1272,11 @@ static NSString *const FractalLogCellIdentifier = @"FractalLogCell";
     self.browsingLogs = NO;
     [self setFollowState:[self latestOffset] - self.logTable.contentOffset.y <= 1];
     [self updateLogEdges];
+    if (self.scrollingEnded) self.scrollingEnded();
+}
+
+- (BOOL)isUserScrolling {
+    return self.logTable.isTracking || self.logTable.isDragging || self.logTable.isDecelerating;
 }
 
 @end

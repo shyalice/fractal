@@ -292,6 +292,7 @@ void kill_in_background(void (^done)(NSString *why)) {
 @property (nonatomic) CGRect stableContentFrame;
 @property (nonatomic) CGSize stableContentSize;
 @property (nonatomic) NSUInteger logCursor, displayedLogCount;
+@property (nonatomic) BOOL pendingLogRefresh;
 @property (nonatomic) BOOL sceneInactive;
 @property (nonatomic) BOOL homeVisible;
 @property (nonatomic) BOOL cardOpen;
@@ -332,6 +333,12 @@ static void run_cleanup_in_background(dispatch_block_t work) {
     __weak typeof(self) weakSelf = self;
     self.runView.selectLogEntry = ^(FractalLogEntry *entry) {
         [weakSelf showSelectableLog:entry];
+    };
+    self.runView.scrollingEnded = ^{
+        if (weakSelf.pendingLogRefresh) {
+            weakSelf.pendingLogRefresh = NO;
+            [weakSelf appendCurrentLogLines];
+        }
     };
     self.wordmark = [self label:@"fractal" size:32 weight:UIFontWeightMedium];
     self.wordmark.font = [UIFont systemFontOfSize:32 weight:UIFontWeightMedium width:UIFontWidthExpanded];
@@ -689,6 +696,11 @@ static void run_cleanup_in_background(dispatch_block_t work) {
 
 - (void)appendCurrentLogLines {
     static const NSUInteger visibleLimit = 250, rebuildAt = 350;
+    if (self.runView.isUserScrolling) {
+        self.pendingLogRefresh = YES;
+        return;
+    }
+    self.pendingLogRefresh = NO;
     NSUInteger cursor = self.logCursor;
     BOOL reset = NO;
     NSString *delta = log_updates(&cursor, &reset, visibleLimit);
