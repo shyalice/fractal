@@ -1,0 +1,19 @@
+{
+  "id": "com.jinsb.carrieroverride",
+  "name": "Carrier Override",
+  "version": "1.0.0",
+  "bundled": false,
+  "author": "jinsb",
+  "section": "Status Bar",
+  "description": "Change the primary and secondary SIM names live, or persist the names through StatusBarOverrides.archive when the app API is available.",
+  "prefs": [
+    { "key": "mode", "title": "Apply mode", "kind": "choice", "default": "Live", "options": ["Live", "Persistent"] },
+    { "key": "primary", "title": "Primary SIM name", "kind": "text", "default": "" },
+    { "key": "secondary", "title": "Secondary SIM name", "kind": "text", "default": "" },
+    { "key": "animate", "title": "Animate the text", "kind": "switch", "default": false },
+    { "key": "interval", "title": "Animation interval (s)", "kind": "slider", "default": 1.2, "min": 0.4, "max": 5, "step": 0.2 },
+    { "key": "apply", "title": "Apply persistent names", "kind": "action", "action": "carrier.override.apply" },
+    { "key": "rollback", "title": "Rollback persistent names", "kind": "action", "action": "carrier.override.reset" },
+    { "kind": "note", "title": "Live mode changes only the running status bar. Persistent mode uses the app's protected archive API and needs a respring; if that API is unavailable, use Live mode. Leave a SIM field empty to keep its stock name." }
+  ]
+}
