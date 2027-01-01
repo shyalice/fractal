@@ -1,4 +1,6 @@
 build/
+/build-nocodesign/
+/build-local/
 /build-artifacts/
 DerivedData/
 xcuserdata/
