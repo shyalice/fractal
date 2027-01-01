@@ -8,7 +8,39 @@ const safe = (what, fn) => { try { return fn(); } catch (e) { log(what + ": " + 
 // ---- the list ---- an entry: { text, date } or { file, type, size, date }
 const stored = cls("NSDictionary").dictionaryWithContentsOfFile_(folder + "/history.plist") || {}; let recent = stored.recents || [], kept = stored.favorites || [];
 const pathOf = e => folder + "/" + String(e.file).split("/").pop(), drop = e => { if (e.file) files.removeItemAtPath_error_(pathOf(e), null); };
-function save() { const d = cls("NSPropertyListSerialization").dataWithPropertyList_format_options_error_({ recents: recent, favorites: kept }, 200, 0, null); if (!d || !d.writeToFile_atomically_(folder + "/history.plist", true)) log("the list could not be written"); }
+const historyQueue = cls("NSOperationQueue").alloc().init(); historyQueue.setMaxConcurrentOperationCount_(1);
+let historyPending = null, historyWrite = null, historySaveTimer = null, historySerial = 0;
+function startHistoryWrite() {
+  if (historyWrite || !historyPending) return;
+  const data = historyPending; historyPending = null;
+  const temp = folder + "/history." + (++historySerial) + ".partial";
+  if (!files.createFileAtPath_contents_attributes_(temp, null, null)) { log("the history could not be staged"); return; }
+  const handle = cls("NSFileHandle").fileHandleForWritingAtPath_(temp);
+  if (!handle) { files.removeItemAtPath_error_(temp, null); log("the history could not be opened"); return; }
+  const job = { temp, handle, op: operation(handle, "writeData:", data), waits: 0 }; historyWrite = job; historyQueue.addOperation_(job.op);
+  function check() {
+    if (historyWrite !== job) return;
+    if (!job.op.isFinished()) { awaitOperation(job, check); return; }
+    try {
+      handle.closeFile();
+      files.removeItemAtPath_error_(folder + "/history.plist", null);
+      if (!files.moveItemAtPath_toPath_error_(temp, folder + "/history.plist", null)) log("the history could not be committed");
+    } catch (e) { files.removeItemAtPath_error_(temp, null); log("history: " + e); }
+    historyWrite = null; startHistoryWrite();
+  }
+  awaitOperation(job, check);
+}
+function save() {
+  historyPending = { recents: recent.slice(), favorites: kept.slice() };
+  if (historySaveTimer) return;
+  historySaveTimer = deferClipboard(0.05, () => {
+    historySaveTimer = null;
+    try {
+      const d = cls("NSPropertyListSerialization").dataWithPropertyList_format_options_error_(historyPending, 200, 0, null);
+      historyPending = d; startHistoryWrite();
+    } catch (e) { historyPending = null; log("history: " + e); }
+  });
+}
 function trim() {
   const most = Number(pref("items")) >= 10 ? Number(pref("items")) : 100; let images = 0;
   recent = recent.filter((e, i) => { if (e.file) images++; if (i < most && !(e.file && images > 40)) return true; drop(e); return false; });
