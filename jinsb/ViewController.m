@@ -1192,7 +1192,8 @@ static void run_cleanup_in_background(dispatch_block_t work) {
         for (FractalApp *app in cards) {
             UIImage *icon = FractalLoadAppIcon(app.bundleIdentifier);
             if (!icon) continue;
-            dispatch_async(dispatch_get_main_queue(), ^{ [weakApps setIcon:icon forApp:app]; });
+            NSString *bundle = [app.bundleIdentifier copy];
+            dispatch_async(dispatch_get_main_queue(), ^{ [weakApps setIcon:icon forBundleIdentifier:bundle]; });
         }
     });
 }
