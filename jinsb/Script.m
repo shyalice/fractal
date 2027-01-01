@@ -731,17 +731,28 @@ BOOL script_reload_all(void) {
     return ok;
 }
 
-void script_kill_all(void) {
+BOOL script_kill_all(void) {
     gRuntimeStopped = YES;
+    script_deactivate_all();
+    if (!g_rl_ready || !inj_target_alive()) return YES;
+
     rl_resident_adopt(@[]);
+    if (!inj_target_alive()) return YES;
+    if (!rl_hooks_remove_all()) return NO;
+
     once();
     NSArray<ScriptTweak *> *all; @synchronized (gTweaks) { all = [gTweaks.allValues copy]; }
-    for (ScriptTweak *tw in all) set_local_tweak_active(tw, NO);
-    BOOL quiet = rl_hooks_remove_all(), pending = !quiet;
-    for (ScriptTweak *tw in all) if (!destroy_tweak(tw)) pending = YES;
-    if (!pending) { @synchronized (gTweaks) { [gTweaks removeAllObjects]; } }
-    else schedule_pending_teardown_retry();
+    BOOL pending = NO;
+    for (ScriptTweak *tw in all) {
+        if (destroy_tweak(tw)) {
+            @synchronized (gTweaks) { if (gTweaks[tw.identifier] == tw) [gTweaks removeObjectForKey:tw.identifier]; }
+        } else {
+            pending = YES;
+        }
+    }
+    if (pending) schedule_pending_teardown_retry();
     rl_log(@"[JS] all script runtimes stopped%@", pending ? @" (cleanup pending)" : @"");
+    return !pending;
 }
 
 NSString *script_eval(NSString *code) {

@@ -6,7 +6,8 @@
 + (instancetype)shared;
 - (BOOL)busy;
 - (void)injectThen:(void (^)(void))done;
-- (void)runtimeWasKilled;
+- (BOOL)needsRelaunch;
+- (void)stopRuntimeWithCompletion:(void (^)(NSString *why))done;
 @end
 void respring_present(UIViewController *host);
 

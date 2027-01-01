@@ -64,7 +64,8 @@ static BOOL record(void (^change)(keep_record *r)) {       // NO: it could not b
         if (!ok) rl_log(@"[KEEP] the record could not be written: %s", strerror(errno)); return ok;
     }
 }
-static BOOL running(void) { return g_rl_ready && inj_target_alive(); }      // (g_rl_ready stays set when SpringBoard ends)
+static atomic_bool g_stop_requested;
+static BOOL running(void) { return !g_stop_requested && g_rl_ready && inj_target_alive(); }
 static BOOL in_front(void) {      // (applicationState says "background" until the window is there)
     for (UIScene *s in UIApplication.sharedApplication.connectedScenes) if (s.activationState == UISceneActivationStateForegroundActive || s.activationState == UISceneActivationStateForegroundInactive) return YES;
     return NO;
@@ -98,7 +99,7 @@ static BOOL listen_here(void) {
 @interface JinsbKeeper : NSObject <NSURLSessionDownloadDelegate>
 @end
 static NSString *const kHold = @"hold", *const kCheck = @"check", *const kSoon = @"soon";
-static BOOL g_kept;                          // the downloads are out, and asked for again when one of them ends
+static atomic_bool g_kept;                   // the downloads are out, and asked for again when one of them ends
 static NSString *g_mark;                     // on the downloads of this run of the app
 static dispatch_queue_t keep_queue(void) { static dispatch_queue_t q; static dispatch_once_t once; dispatch_once(&once, ^{ q = dispatch_queue_create("rl.keep", DISPATCH_QUEUE_SERIAL); }); return q; }
 static NSMutableDictionary<NSString *, NSNumber *> *g_current;      // the download that counts, by session; keep_queue only
@@ -202,9 +203,18 @@ void keep_set(NSString *option, BOOL on) {
     go_on();
 }
 void keep_settled(void) { if (keep_is_on(kKeepRunning)) record(^(keep_record *r) { r->unsettled = 0; }); }
-void keep_injecting(BOOL asked) { if (keep_is_on(kKeepRunning)) record(^(keep_record *r) { r->unsettled = 1; if (asked) keep_fresh(r); }); }
+void keep_injecting(BOOL asked) {
+    g_stop_requested = NO;
+    if (keep_is_on(kKeepRunning)) record(^(keep_record *r) { r->unsettled = 1; if (asked) keep_fresh(r); });
+}
 void keep_injected(void) { go_on(); }
-void keep_stopping(void) { if (keep_is_on(kKeepRunning)) record(^(keep_record *r) { r->wanted = 0; }); }
+void keep_stopping(void) {
+    g_stop_requested = YES;
+    if (keep_is_on(kKeepRunning)) record(^(keep_record *r) { r->wanted = 0; });
+    if (atomic_exchange(&g_kept, NO)) {
+        for (NSString *name in @[kHold, kCheck, kSoon]) forget(name);
+    }
+}
 void keep_still_here(void) { if (keep_is_on(kKeepRunning) && g_kept && running()) { record(NULL); if (!g_rec.wanted) record(^(keep_record *r) { r->wanted = 1; }); } }
 NSString *keep_restart(void) {
     if (kernel_busy() || app_is_entering()) return T(@"Another app is being entered right now.");

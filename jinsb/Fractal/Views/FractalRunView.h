@@ -7,6 +7,7 @@
 @property (nonatomic) BOOL behindCard;
 @property (nonatomic, copy, nullable) void (^selectLogEntry)(FractalLogEntry * _Nullable entry);
 - (void)setPreviewComplete:(BOOL)complete animated:(BOOL)animated;
+- (void)setKeepsRunning:(BOOL)keepRunning;
 - (void)resetLogs;
 - (void)appendLogEntries:(NSArray<FractalLogEntry *> * _Nonnull)entries;
 @end
