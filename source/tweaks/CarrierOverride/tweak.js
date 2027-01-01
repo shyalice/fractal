@@ -2,6 +2,7 @@
 // Persistent mode is handled by the app-side archive API and is independent
 // of this live path. No generic clock/status text view is touched.
 let primaryEntry = null, secondaryEntry = null;
+let cached = new WeakMap();
 let live = false;
 
 function nameFor(base) {
@@ -19,10 +20,18 @@ function textEntry(entry, base) {
 }
 function replacement(entry, base, slot) {
   if (!entry || !base) return entry;
+  const old = cached.get(entry);
+  if (old && old.base === base) {
+    if (slot === "primary") primaryEntry = old;
+    else secondaryEntry = old;
+    return old.entry;
+  }
   let copy = entry;
   try { const made = entry.copy(); if (made) copy = made; } catch (e) { }
-  if (slot === "primary") primaryEntry = { entry: copy, base };
-  else secondaryEntry = { entry: copy, base };
+  const result = { entry: copy, base };
+  cached.set(entry, result);
+  if (slot === "primary") primaryEntry = result;
+  else secondaryEntry = result;
   return textEntry(copy, base);
 }
 function repaint() {
@@ -37,7 +46,8 @@ function repaint() {
 }
 function configure(enabled) {
   live = enabled === false ? false : (pref("mode") || "Live") === "Live";
-  if (!live) { primaryEntry = null; secondaryEntry = null; return; }
+  if (!live) { primaryEntry = null; secondaryEntry = null; cached = new WeakMap(); return; }
+  cached = new WeakMap();
   if (primaryEntry) primaryEntry.base = pref("primary") || "";
   if (secondaryEntry) secondaryEntry.base = pref("secondary") || "";
   repaint();

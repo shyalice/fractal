@@ -87,8 +87,8 @@ static NSString *number_text(double v, double step) {       // as many decimals 
         // to zero width.
         cell.textLabel.text = nil;
         NSString *action = r[@"action"];
-        UIButtonConfiguration *conf = [UIButtonConfiguration grayButtonConfiguration]; conf.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
-        UIButton *button = [UIButton buttonWithConfiguration:conf primaryAction:nil]; button.configuration.title = T(r[@"title"]);
+        UIButtonConfiguration *conf = [UIButtonConfiguration grayButtonConfiguration]; conf.cornerStyle = UIButtonConfigurationCornerStyleCapsule; conf.title = T(r[@"title"]);
+        UIButton *button = [UIButton buttonWithConfiguration:conf primaryAction:nil];
         [button sizeToFit]; CGRect buttonFrame = button.frame; buttonFrame.size.width = MIN(MAX(buttonFrame.size.width, 120), 240); buttonFrame.size.height = 36; button.frame = buttonFrame;
         __weak UIButton *weakButton = button;
         [button addAction:[UIAction actionWithHandler:^(UIAction *a) {
