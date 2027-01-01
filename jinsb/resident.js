@@ -409,7 +409,7 @@ function ask(what, ...args) {                    // a question to the router, an
   const line = keep('__jinsb.' + what + '(' + args.map(literal).join() + ')'), v = mo(other, 'evaluateScript:', line.p), r = v.p ? objectOf(mo(v.p, 'toString')) : null; if (!r || r === 'undefined' || !line.inv) { const e = mo(other, 'exception'); throw new Error('router: ' + what + ': ' + (e.p ? objectOf(mo(e.p, 'toString')) : 'no answer')); } return r;
 }
 const base = rec => rec.parent ? C('class_getMethodImplementation', rec.parent.c, rec.sel) : rec.imp;         // what runs below all layers: for a method that is only inherited, whatever the class above has now
-const applicable = rec => rec.layers.filter(l => l.tweak.active && (l.fn || l.on));
+const applicable = rec => rec.activeLayers || (rec.activeLayers = rec.layers.filter(l => l.tweak.active && (l.fn || l.on)));
 function scripts(rec, inv) {                     // the router sends a call here: inv holds self, _cmd, ..., and takes the result
   const kept = [], s = take(); try { inv.getArgumentAtIndex(BASE + s, 0); const p = u64[s >> 3], layers = applicable(rec); layer(rec, layers, layers.length - 1, p, inv, s, kept); }
   catch (x) { say('engine', rec.name + ': ' + x); const n = rec.types[0][0] === 'v' ? 0 : room(rec.types[0]); if (n && n <= 512) { clear(s, n); inv.setReturnValue(BASE + s); } } finally { give(s); }      // the original has raised an exception that no script caught (or the engine has a bug): the caller gets nil
@@ -454,7 +454,7 @@ function lookUp(cname, sname) {                  // "+Name": class method
 }
 function record(f) {
   const key = f.c + ':' + f.sel; let rec = hooks.get(key); if (rec) return rec; const chain = superclasses(f.c), up = chain[1], encoding = C('method_getTypeEncoding', f.method), imp = C('method_getImplementation', f.method);
-  rec = { c: f.c, sel: f.sel, meta: f.meta, name: nameOf(f.sel), encoding, types: types(text(encoding)), imp, now: imp, own: false, parent: null, inherited: !!up && C('class_getInstanceMethod', up, f.sel) === f.method, layers: [], fixed: [], code: 0n, capture: false, id: nextRecordID++, script: null, other: 0n, over: 0n };
+  rec = { c: f.c, sel: f.sel, meta: f.meta, name: nameOf(f.sel), encoding, types: types(text(encoding)), imp, now: imp, own: false, parent: null, inherited: !!up && C('class_getInstanceMethod', up, f.sel) === f.method, layers: [], activeLayers: null, fixed: [], code: 0n, capture: false, id: nextRecordID++, script: null, other: 0n, over: 0n };
   if (rec.inherited) for (const c of chain.slice(1)) { const r = hooks.get(c + ':' + f.sel); if (r) { if (C('class_getInstanceMethod', c, f.sel) === f.method) rec.parent = r; break; } }       // (not if a class in between has a method of its own)
   for (const r of hooks.values()) if (r.inherited && r.sel === f.sel) { const l = superclasses(r.c), i = l.indexOf(f.c); if (i > 0 && (!r.parent || l.indexOf(r.parent.c) > i) && C('class_getInstanceMethod', l[1], f.sel) === f.method) r.parent = rec; }
   hooks.set(key, rec); return rec;
@@ -470,6 +470,7 @@ function filtersOf(rec) {                        // the filters alone, for the t
 function inform(rec) { if (rec.code) ask('set', rec.id, rec.c, rec.sel, base(rec), rec.layers.some(l => l.tweak.active && l.fn) ? rec.script.p : 0n, filtersOf(rec), rec.parent && rec.parent.code && !rec.parent.capture ? rec.parent.id : -1, rec.now === rec.code || rec.layers.some(l => l.tweak.active) && !rec.fixed.some(x => x.tweak.active && x.wanted) ? 1 : 0); }       // the last: does the method have our code
 function makeCode(rec) { rec.script = rec.script || block(inv => scripts(rec, inv), '@'); const [imp, way, old] = ask('make', rec.id, rec.c, rec.sel, rec.types, rec.name).split(' '); rec.capture = way === 'capture'; rec.other = BigInt(old); rec.code = BigInt(imp); }
 function refresh(rec) {                          // puts in place what belongs there: a constant, the hook, or what iOS had
+  rec.activeLayers = null;
   const f = rec.fixed.filter(x => x.tweak.active && x.wanted).pop(), hooked = rec.layers.some(l => l.tweak.active); if (!f && !rec.code && hooked) makeCode(rec);
   let target = f ? f.imp : rec.over || (hooked ? rec.code : base(rec)), put = false; const now = C('class_getMethodImplementation', rec.c, rec.sel); if (rec.parent && !rec.own) rec.now = now;
   if (now === target && (rec.own || !f && target !== rec.code)) rec.now = target; else if (now === rec.now) put = true;
@@ -717,7 +718,7 @@ function functionsFor(tweak) {
     always: (c, sel, v) => always(tweak, String(c), String(sel), !!v),
     filter: (c, sel, n, format) => { const f = lookUp(String(c), String(sel)), one = { arg: Number(n), on: true }; if (!f) { say(id, 'filter: ' + c + ' ' + sel + ' does not exist'); return () => {}; }
       if (!Number.isInteger(one.arg) || one.arg < 0 || (types(text(C('method_getTypeEncoding', f.method)))[one.arg + 3] || '')[0] !== '@') { say(id, 'filter: ' + f.title + ' has no object as argument ' + n); return () => {}; }
-      try { const k = keep(String(format)); one.test = mo(CLASS('NSPredicate'), 'predicateWithFormat:', k.p); C('objc_retain', one.test.p); } catch (e) { say(id, 'filter: ' + e); return () => {}; } install(tweak, f, one); return on => { if (one.on === !!on) return; one.on = !!on; if (tweaks.get(id) === tweak) inform(one.rec); }; },
+      try { const k = keep(String(format)); one.test = mo(CLASS('NSPredicate'), 'predicateWithFormat:', k.p); C('objc_retain', one.test.p); } catch (e) { say(id, 'filter: ' + e); return () => {}; } install(tweak, f, one); return on => { if (one.on === !!on) return; one.on = !!on; one.rec.activeLayers = null; if (tweaks.get(id) === tweak) inform(one.rec); }; },
     views: name => views(String(name)), after: (s, fn) => timer(tweak, Number(s), fn, false),
     idleAfter: (s, fn) => timer(tweak, Number(s), fn, false, false, true), every: (s, fn) => timer(tweak, Number(s), fn, true), springboardEvery: (s, fn) => springboardTimer(tweak, s, fn),
     pref: key => { const v = tweak.prefs[key]; return v === undefined ? null : v; }, onPrefs: fn => { tweak.onPrefs.push(fn); }, onSwitch: fn => { tweak.onSwitch.push(fn); },
