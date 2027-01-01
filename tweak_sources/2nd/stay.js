@@ -23,13 +23,14 @@ function configure() {
   dayAttributes = { NSFont: Font.systemFontOfSize_weight_(size("dateSize", 8), 0) };
   cached = null; cachedAt = -1; dateLine = null; dateUpdated = -1; previousDate = null;
 }
-function build() {
-  const at = Math.floor(Date.now() / (secondsShown ? 1000 : 60000));
+function build(timestamp = Date.now()) {
+  const at = Math.floor(timestamp / (secondsShown ? 1000 : 60000));
   if (cached && at === cachedAt) return cached;
-  const now = cls("NSDate").date(), both = cls("NSMutableAttributedString").alloc().init();
+  const now = cls("NSDate").dateWithTimeIntervalSince1970_(timestamp / 1000);
+  const both = cls("NSMutableAttributedString").alloc().init();
   both.appendAttributedString_(line(time.stringFromDate_(now), timeAttributes));
   both.appendAttributedString_(newline);
-  const datePeriod = Math.floor(Date.now() / (dateShowsSeconds ? 1000 : 60000));
+  const datePeriod = Math.floor(timestamp / (dateShowsSeconds ? 1000 : 60000));
   if (datePeriod !== dateUpdated || !dateLine) {
     const text = day.stringFromDate_(now);
     if (text !== previousDate || !dateLine) { previousDate = text; dateLine = line(text, dayAttributes); }
@@ -52,8 +53,10 @@ function show(view, text) {
 }
 function adopt() { for (const view of views(VIEW)) { const text = view.text(); if (isClock(text)) { theirs = text; show(view); } } }        // the clocks on screen
 function tick(always) {
-  const now = Math.floor(Date.now() / 60000); if (!always && now === minute && !secondsShown) return; minute = now;
-  const text = build(), plain = text.string(); if (!always && plain === shown) return; shown = plain;
+  const timestamp = Date.now(), now = Math.floor(timestamp / 60000);
+  if (!always && now === minute && !secondsShown) return;
+  minute = now;
+  const text = build(timestamp), plain = text.string(); if (!always && plain === shown) return; shown = plain;
   for (const view of clocks.allObjects()) if (view.window()) view.setAttributedText_(text);
 }
 function scheduleRefresh() {

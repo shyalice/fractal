@@ -180,11 +180,33 @@ function lay() {                                 // the panel in its window, tur
   panel.setTransform_([1, 0, 0, 1, 0, 0]); panel.setBounds_([0, 0, W, H]); panel.setCenter_(side ? [H / 2, W / 2] : [W / 2, H / 2]); panel.setTransform_([c, s, -s, c, 0, 0]);
 }
 function slide(frame, seconds) { const V = cls("UIView"); V.beginAnimations_context_(null, null); V.setAnimationDuration_(seconds); window.setFrame_(frame); V.commitAnimations(); }
-function close() { if (!open) return; open = false; slide(place(false), 0.25); after(0.3, () => { if (!open) window.setHidden_(true); }); }
+function close() {
+  if (!open) return;
+  open = false;
+  const closingTurn = ++turn;
+  slide(place(false), 0.25);
+  after(0.3, () => { if (!open && closingTurn === turn) window.setHidden_(true); });
+}
 function watch(mine) {                           // while it is open the phone may be turned
-  after(0.4, () => { if (!open || mine !== turn) return; safe("turn", () => {
-    const s = sceneNow(), now = s ? sizeOf(s.screen().bounds()) : screen, o = orientation(); if (s && !s.isEqual_(window.windowScene())) { open = false; window.setHidden_(true); return; }
-    if (o !== turned || now[0] !== screen[0] || now[1] !== screen[1]) { screen = now; turned = o; window.setFrame_(place(true)); lay(); } }); watch(mine); });
+  after(0.4, () => {
+    if (!open || mine !== turn) return;
+    safe("turn", () => {
+      const scene = sceneNow();
+      if (scene && !scene.isEqual_(window.windowScene())) {
+        open = false;
+        window.setHidden_(true);
+        return;
+      }
+      const size = scene ? sizeOf(scene.screen().bounds()) : screen, nextOrientation = orientation();
+      if (nextOrientation !== turned || size[0] !== screen[0] || size[1] !== screen[1]) {
+        screen = size;
+        turned = nextOrientation;
+        window.setFrame_(place(true));
+        lay();
+      }
+    });
+    if (open && mine === turn) watch(mine);
+  });
 }
 function build(scene) {
   const [W, H] = measure(); window = cls("UIWindow").alloc().initWithWindowScene_(scene); window.setWindowLevel_(1101); window.setTag_(TAG); window.setBackgroundColor_(color("clearColor")); window.setClipsToBounds_(true); window.layer().setCornerRadius_(22);
