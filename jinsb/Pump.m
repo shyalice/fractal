@@ -66,6 +66,16 @@ uint64_t pump_fn(const char *name) {
         uint64_t a = pump_sym(name); if (!a) { L(@"[PUMP] symbol %s not found", name); return 0; }
         uint64_t s = g_pump_sign(a); c[@(name)] = @(s); return s; }
 }
+void pump_fn_reset(void) {
+    static NSMutableDictionary *c;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ c = [NSMutableDictionary dictionary]; });
+    @synchronized (c) { [c removeAllObjects]; }
+    inj_delta = 0;
+    g_pump_idle = NULL;
+    g_pump_is_tweak_thread = NULL;
+    g_pump_sign = NULL;
+}
 // ___invoking___ is not exported: it is the BL target inside -[NSInvocation invokeUsingIMP:] that starts with
 // pacibsp ... str x1, [sp]
 uint64_t pump_invoking(void) {
@@ -82,6 +92,14 @@ int pump_local_create(Pump *p, const char *path, const char *name) {
     unlink(path); p->fd = open(path, O_RDWR | O_CREAT, 0666); if (p->fd < 0) { L(@"[PUMP] cannot create %s: errno %d", path, errno); return -1; }
     if (ftruncate(p->fd, PUMP_SIZE + PUMP_EXTRA)) return -1; fchmod(p->fd, 0666); p->end = PUMP_SIZE + PUMP_EXTRA;
     p->L = mmap(NULL, PUMP_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, p->fd, 0); return p->L == MAP_FAILED ? -1 : 0;
+}
+void pump_reset(Pump *p) {
+    if (!p) return;
+    if (p->L && p->L != MAP_FAILED) munmap(p->L, PUMP_SIZE);
+    if (p->fd >= 0) close(p->fd);
+    if (p->path[0]) unlink(p->path);
+    memset(p, 0, sizeof *p);
+    p->fd = -1;
 }
 void *pump_scratch(Pump *p, size_t n, uint64_t *t) {
     n = (n + 15) & ~15ull; if (p->scratch + n > PUMP_SIZE - 0x100) p->scratch = PUMP_SCRATCH;

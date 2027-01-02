@@ -1,6 +1,6 @@
 // ClipLog: a history of what was copied, text and images, in a panel over any app. After ClipLog by the same author,
 // where a daemon watches the touches; here a long swipe up that starts on the keyboard is seen by a gesture recognizer in
-// SpringBoard's window for system gestures, which gets the touches over every app. Also: a swipe along the side of the
+// SpringBoard's window for system gestures, which gets the touches over every app. Also: a strip at the side of the
 // screen, or the Action button (RealActionButton). iOS can ask before SpringBoard reads
 // what was copied (#119, #121): with "late" on it is only read when the list opens.
 // The history stays in this app's Library/ClipLog (not shown in the Files app): history.plist and one file per image.
@@ -25,34 +25,7 @@ uint64_t rl_c(const char *function, int count, ...);       // a C function calle
 static NSMutableArray<NSDictionary *> *clRecent, *clKept;
 static NSString *clFolder(void) { static NSString *f; if (!f) f = [NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES).firstObject stringByAppendingPathComponent:@"ClipLog"]; return f; }
 static NSString *clPath(NSDictionary *e) { return [clFolder() stringByAppendingPathComponent:[e[@"file"] lastPathComponent]]; }
-static dispatch_queue_t clHistoryQueue;
-static NSObject *clHistoryLock;
-static NSDictionary *clHistoryPending;
-static BOOL clHistoryWriting;
-static void clWriteHistory(void *context) {
-    for (;;) {
-        @autoreleasepool {
-            NSDictionary *job;
-            @synchronized (clHistoryLock) {
-                job = clHistoryPending; clHistoryPending = nil;
-                if (!job) { clHistoryWriting = NO; return; }
-            }
-            @try { [job[@"data"] writeToFile:job[@"path"] options:NSDataWritingAtomic error:nil]; } @catch (id e) { }
-        }
-    }
-}
-static void clSave(void) {
-    NSData *data = [NSPropertyListSerialization dataWithPropertyList:@{ @"recents": clRecent, @"favorites": clKept } format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
-    if (!data) return;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ clHistoryLock = [NSObject new]; clHistoryQueue = dispatch_queue_create("cliplog.history", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0)); });
-    BOOL start;
-    @synchronized (clHistoryLock) {
-        clHistoryPending = @{ @"data": data, @"path": [clFolder() stringByAppendingPathComponent:@"history.plist"] };
-        start = !clHistoryWriting; clHistoryWriting = YES;
-    }
-    if (start) dispatch_async_f(clHistoryQueue, NULL, clWriteHistory);
-}
+static void clSave(void) { [@{ @"recents": clRecent, @"favorites": clKept } writeToFile:[clFolder() stringByAppendingPathComponent:@"history.plist"] atomically:YES]; }
 static void clLoad(void) {
     mkdir(clFolder().fileSystemRepresentation, 0755);
     NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:[clFolder() stringByAppendingPathComponent:@"history.plist"]];
@@ -75,10 +48,6 @@ static void clAdd(NSMutableDictionary *e) {
 
 // ---- the pasteboard ----
 static NSInteger clSeen = -1;
-static BOOL clEnabled = YES;
-static NSUInteger clGeneration;
-static int clPasteToken = -1, clToggleToken = -1;
-static NSOperationQueue *clQueue;
 static NSString *clHash(NSString *path, unsigned long long *size) {
     NSData *d = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil]; *size = d.length; if (!d.length) return nil;
     unsigned char h[CC_SHA256_DIGEST_LENGTH]; CC_SHA256(d.bytes, (CC_LONG)d.length, h); NSMutableString *s = [NSMutableString string]; for (int i = 0; i < 16; i++) [s appendFormat:@"%02x", h[i]]; return s;
@@ -91,30 +60,19 @@ static NSString *clHash(NSString *path, unsigned long long *size) {
 @end
 static void clArrived(void);
 static void clWait(id op, NSInteger change, int left, void (^take)(id)) {
-    NSUInteger generation = clGeneration;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         @try {
-            if (!clEnabled || generation != clGeneration || change != clSeen) { [op cancel]; return; }
-            if (![op isFinished]) { if (left > 0) clWait(op, change, left - 1, take); else { [op cancel]; NSLog(@"[ClipLog] the app that copied did not hand it over"); } return; }
+            if (change != clSeen) return;                                   // something else was copied since
+            if (![op isFinished]) { if (left > 0) clWait(op, change, left - 1, take); else NSLog(@"[ClipLog] the app that copied did not hand it over"); return; }
             take([op result]); clArrived();
         } @catch (NSException *e) { NSLog(@"[ClipLog] pasteboard: %@", e); }
     });
 }
 static CFAbsoluteTime clAsked;                 // when something was last read: see the hook below
-static void clBeginFetch(id target, SEL sel, id arg, NSInteger change, NSUInteger generation, int left, void (^take)(id)) {
-    if (!clEnabled || generation != clGeneration || change != clSeen) return;
-    if ([clQueue operationCount] >= 3) {
-        if (left > 0) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ clBeginFetch(target, sel, arg, change, generation, left - 1, take); });
-        else NSLog(@"[ClipLog] the clipboard read queue is busy");
-        return;
-    }
-    id op = [[objc_getClass("NSInvocationOperation") alloc] initWithTarget:target selector:sel object:arg]; if (!op) return;
-    clAsked = CFAbsoluteTimeGetCurrent(); [clQueue addOperation:op]; clWait(op, change, 80, take);
-}
 static void clFetch(id target, SEL sel, id arg, void (^take)(id)) {
-    if (!clEnabled) return;
-    if (!clQueue) { clQueue = [objc_getClass("NSOperationQueue") new]; [clQueue setMaxConcurrentOperationCount:3]; }
-    clBeginFetch(target, sel, arg, clSeen, clGeneration, 80, take);
+    static id queue; if (!queue) { queue = [objc_getClass("NSOperationQueue") new]; [queue setMaxConcurrentOperationCount:3]; }
+    id op = [[objc_getClass("NSInvocationOperation") alloc] initWithTarget:target selector:sel object:arg]; if (!op) return;
+    clAsked = CFAbsoluteTimeGetCurrent(); [queue addOperation:op]; clWait(op, clSeen, 80, take);
 }
 static void clTakeText(UIPasteboard *pb) { clFetch(pb, @selector(string), nil, ^(id s) { if ([s length] && [s length] < 100000) clAdd([@{ @"text": [s copy] } mutableCopy]); }); }
 static BOOL clTakeImage(UIPasteboard *pb, NSArray *types) {
@@ -122,8 +80,6 @@ static BOOL clTakeImage(UIPasteboard *pb, NSArray *types) {
     for (NSArray *k in known) {
         if (![types containsObject:k[0]]) continue;
         clFetch(pb, @selector(dataForPasteboardType:), k[0], ^(id data) {
-            unsigned long long bytes = [data length];
-            if (!bytes || bytes > 30000000) { NSLog(@"[ClipLog] image left out (%llu bytes)", bytes); return; }
             NSString *file = [NSString stringWithFormat:@"%.0f.%@", [[NSDate date] timeIntervalSince1970] * 1000, k[1]], *path = [clFolder() stringByAppendingPathComponent:file];
             if (![data length] || ![data writeToFile:path atomically:YES]) { NSLog(@"[ClipLog] no image data"); return; }       // (written by SpringBoard: the bytes do not come through here)
             unsigned long long size = 0; NSString *hash = clHash(path, &size);
@@ -135,9 +91,8 @@ static BOOL clTakeImage(UIPasteboard *pb, NSArray *types) {
     return NO;
 }
 static void clLook(void) {
-    if (!clEnabled) return;
     @try {
-        UIPasteboard *pb = [UIPasteboard generalPasteboard]; NSInteger n = pb.changeCount; if (n == clSeen) return; clSeen = n; [clQueue cancelAllOperations];
+        UIPasteboard *pb = [UIPasteboard generalPasteboard]; NSInteger n = pb.changeCount; if (n == clSeen) return; clSeen = n;
         NSArray *types = pb.pasteboardTypes; if (!types.count) return;
         for (NSString *t in types) if ([t hasSuffix:@"ConcealedType"] || [t hasSuffix:@"TransientType"]) return;           // a password manager asks not to keep it
         if (rl_pref_bool(CL, "images") && clTakeImage(pb, types)) return;
@@ -148,15 +103,14 @@ static void clLook(void) {
 // The word of a change can come before SpringBoard's pasteboard knows of it (the count is still the old one).
 static void clLookAgain(NSInteger seen, int turn) {
     static const double after[3] = { 0.3, 0.7, 2 }; if (turn >= 3) return;
-    NSUInteger generation = clGeneration;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(after[turn] * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ if (!clEnabled || generation != clGeneration || clSeen != seen) return; clLook(); if (clSeen == seen) clLookAgain(seen, turn + 1); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(after[turn] * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ if (clSeen != seen) return; clLook(); if (clSeen == seen) clLookAgain(seen, turn + 1); });
 }
 
 // ---- the panel ----
 @interface CLPanel : UIView <UITableViewDataSource, UITableViewDelegate, UIGestureRecognizerDelegate>
 @property (nonatomic, strong) UITableView *table;
 @end
-static UIWindow *clWindow; static CLPanel *clPanel; static BOOL clOpen;
+static UIWindow *clWindow, *clStrip; static CLPanel *clPanel; static BOOL clOpen;
 static NSCache *clThumbs;
 static void clArrived(void) { if (clOpen) [clPanel.table reloadData]; }
 
@@ -203,7 +157,6 @@ static void clWatch(unsigned turn) {
     });
 }
 static void clShow(void) {
-    if (!clEnabled) return;
     if (clOpen) { clClose(); return; }
     clLook(); UIWindowScene *scene = clScene(); if (!scene) return; clScreen = scene.screen.bounds.size; clTurned = clOrientation(); CGRect to = clPlace(YES), from = clPlace(NO);
     if (!clWindow) {
@@ -217,18 +170,16 @@ static void clShow(void) {
     NSLog(@"[ClipLog] panel: screen %.0fx%.0f, orientation %ld, window %.0f,%.0f %.0fx%.0f", clScreen.width, clScreen.height, clTurned, to.origin.x, to.origin.y, to.size.width, to.size.height);
 }
 // Command-V from SpringBoard into the field that still has the keyboard.
-static BOOL clCommandDown, clVDown;
 static void clKey(int usage, int down) {
     static uint64_t client; if (!client) client = rl_c("IOHIDEventSystemClientCreate", 1, 0ull); if (!client) return;       // (kept: one that is let go takes its events along)
     uint64_t e = rl_c("IOHIDEventCreateKeyboardEvent", 6, 0ull, rl_c("mach_absolute_time", 0), 7ull, (uint64_t)usage, (uint64_t)down, 0ull); if (!e) { NSLog(@"[ClipLog] no key event"); return; }
     rl_c("IOHIDEventSetSenderID", 2, e, 0x8000000817319375ull); rl_c("IOHIDEventSystemClientDispatchEvent", 2, client, e); rl_c("CFRelease", 1, e);
-    if (usage == 0xE3) clCommandDown = down; else if (usage == 0x19) clVDown = down;
 }
+static CFAbsoluteTime clPasted;
 static void clPaste(void) {
-    if (!clEnabled) return;
-    NSUInteger generation = clGeneration;
+    clPasted = CFAbsoluteTimeGetCurrent();
     static const int keys[4][2] = { { 0xE3, 1 }, { 0x19, 1 }, { 0x19, 0 }, { 0xE3, 0 } };
-    for (int i = 0; i < 4; i++) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, i * 40 * (int64_t)NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ if (clEnabled && generation == clGeneration) clKey(keys[i][0], keys[i][1]); });
+    for (int i = 0; i < 4; i++) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, i * 40 * (int64_t)NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ clKey(keys[i][0], keys[i][1]); });
 }
 static NSDictionary *clEntry(NSIndexPath *ip) { NSArray *a = ip.section ? clRecent : clKept; return ip.row < (NSInteger)a.count ? a[ip.row] : nil; }
 static void clPick(NSDictionary *e) {
@@ -243,29 +194,7 @@ static void clPick(NSDictionary *e) {
     clSeen = pb.changeCount; NSLog(@"[ClipLog] %@ is on the pasteboard", e[@"file"] ? @"image" : @"text");
 }
 
-static int clSwipeMode = 3;
 static NSMutableArray<UISwipeGestureRecognizer *> *clSwipes;      // four per display (up, down, left, right): the iPhone Duo has two
-
-static BOOL clEdgePoint(UIScreen *screen, UIView *view, CGPoint point, long o) {
-    id<UICoordinateSpace> space = screen.fixedCoordinateSpace;
-    CGRect b = space.bounds;
-    CGPoint p = [view convertPoint:point toCoordinateSpace:space];
-    CGFloat x = p.x - b.origin.x, y = p.y - b.origin.y, W = b.size.width, H = b.size.height;
-    CGFloat vx = x, vy = y, w = W, h = H;
-    if (o == 2) { vx = W - x; vy = H - y; }
-    else if (o == 3) { vx = y; vy = W - x; w = H; h = W; }
-    else if (o == 4) { vx = H - y; vy = x; w = H; h = W; }
-    CGFloat distance = clSwipeMode == 2 ? vx : w - vx;
-    return distance >= 0 && distance <= 48 && vy >= 20 && vy <= h;
-}
-static UIScreen *clSwipeScreen(NSUInteger i) {
-    NSArray *screens = [UIScreen screens];
-    return i / 4 < screens.count ? screens[i / 4] : [UIScreen mainScreen];
-}
-static BOOL clSwipeIsUp(NSUInteger i, long o) {
-    static const int up[5] = { 0, 0, 1, 3, 2 };
-    return !clOpen && clSwipeMode != 3 && (int)(i % 4) == up[o];
-}
 
 @implementation CLPanel
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -282,29 +211,19 @@ static BOOL clSwipeIsUp(NSUInteger i, long o) {
     return self;
 }
 - (void)cl_close:(id)sender { clClose(); }
-// The same system recognizers work over the foreground app and its keyboard.
+// A long swipe anywhere asks here first: only one that began on the keyboard and goes up, as the interface is turned, is
+// taken. The keyboard then loses that touch (it would write a word otherwise); every other touch is left alone.
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
     @try {
         NSUInteger i = [clSwipes indexOfObjectIdenticalTo:(UISwipeGestureRecognizer *)g]; if (i == NSNotFound) return YES;
-        long o = clOrientation(); if (!clSwipeIsUp(i, o)) return NO;
-        UIScreen *screen = clSwipeScreen(i); UIView *v = g.view;
-        CGPoint point = [g locationInView:v];
-        if (clSwipeMode != 0) return clEdgePoint(screen, v, point, o);
-        CGPoint p = [v convertPoint:point toCoordinateSpace:screen.fixedCoordinateSpace];
+        // The window of the system gestures does not turn with the interface: "up" is one of its four sides.
+        static const int up[5] = { 0, 0, 1, 3, 2 }; long o = clOrientation(); if (clOpen || (int)(i % 4) != up[o]) return NO;
+        NSArray *screens = [UIScreen screens]; UIScreen *screen = i / 4 < screens.count ? screens[i / 4] : [UIScreen mainScreen];
+        UIView *v = g.view; CGPoint p = [v convertPoint:[g locationInView:v] toCoordinateSpace:screen.fixedCoordinateSpace];
         id keyboard = [[[UIApplication sharedApplication] systemUIScenesCoordinator] inputUISceneController];
-        return [keyboard pointInScreenFixedCoordinateSpace:p isInsideKeyboardContentOnDisplay:[screen displayIdentity]];
-    } @catch (NSException *e) { NSLog(@"[ClipLog] swipe: %@", e); return NO; }
-}
-- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldReceiveTouch:(UITouch *)touch {
-    @try {
-        NSUInteger i = [clSwipes indexOfObjectIdenticalTo:(UISwipeGestureRecognizer *)g]; if (i == NSNotFound) return YES;
-        long o = clOrientation(); if (!clSwipeIsUp(i, o)) return NO;
-        UIScreen *screen = clSwipeScreen(i); UIView *v = g.view; CGPoint point = [touch locationInView:v];
-        if (clSwipeMode != 0) return clEdgePoint(screen, v, point, o);
-        CGPoint p = [v convertPoint:point toCoordinateSpace:screen.fixedCoordinateSpace];
-        id keyboard = [[[UIApplication sharedApplication] systemUIScenesCoordinator] inputUISceneController];
-        return [keyboard pointInScreenFixedCoordinateSpace:p isInsideKeyboardContentOnDisplay:[screen displayIdentity]];
-    } @catch (NSException *e) { NSLog(@"[ClipLog] touch: %@", e); return NO; }
+        BOOL on = [keyboard pointInScreenFixedCoordinateSpace:p isInsideKeyboardContentOnDisplay:[screen displayIdentity]];
+        if (on) NSLog(@"[ClipLog] swipe up on the keyboard from %.0f,%.0f, orientation %ld", p.x, p.y, o); return on;
+    } @catch (NSException *e) { NSLog(@"[ClipLog] keyboard swipe: %@", e); return NO; }
 }
 - (void)cl_keyboard:(UISwipeGestureRecognizer *)g { @try { if (!clOpen) clShow(); } @catch (NSException *e) { NSLog(@"[ClipLog] keyboard swipe: %@", e); } }
 - (void)cl_swiped:(id)sender { @try { clShow(); } @catch (NSException *e) { NSLog(@"[ClipLog] panel: %@", e); } }
@@ -326,7 +245,7 @@ static BOOL clSwipeIsUp(NSUInteger i, long o) {
 }
 - (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)ip {
     NSDictionary *e = clEntry(ip); if (!e) return;
-    @try { [t deselectRowAtIndexPath:ip animated:YES]; clPick(e); clClose(); if (rl_pref_bool(CL, "paste")) { NSUInteger generation = clGeneration; dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ if (generation == clGeneration) clPaste(); }); } } @catch (NSException *x) { NSLog(@"[ClipLog] pick: %@", x); }
+    @try { [t deselectRowAtIndexPath:ip animated:YES]; clPick(e); clClose(); if (rl_pref_bool(CL, "paste")) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ clPaste(); }); } @catch (NSException *x) { NSLog(@"[ClipLog] pick: %@", x); }
 }
 - (UISwipeActionsConfiguration *)tableView:(UITableView *)t trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)ip {
     NSDictionary *e = clEntry(ip); if (!e) return nil; BOOL kept = !ip.section;
@@ -339,7 +258,7 @@ static BOOL clSwipeIsUp(NSUInteger i, long o) {
 // ---- what opens it ----
 static void clPlaceSwipe(void) {
     @try {
-        clSwipeMode = clEnabled ? rl_pref_choice(CL, "open") : 3; if (clSwipeMode < 0 || clSwipeMode >= 3) { for (UISwipeGestureRecognizer *g in clSwipes) g.enabled = NO; return; }
+        BOOL want = rl_pref_choice(CL, "open") == 0; if (!want) { for (UISwipeGestureRecognizer *g in clSwipes) g.enabled = NO; return; }
         if (!clPanel) { clShow(); clOpen = NO; clWindow.hidden = YES; }                                  // (makes the panel: it is the gesture's target)
         if (!clPanel) { NSLog(@"[ClipLog] no panel yet"); return; }
         if (!clSwipes) {
@@ -347,67 +266,47 @@ static void clPlaceSwipe(void) {
             for (UIScreen *screen in [UIScreen screens]) for (int k = 0; k < 4; k++) {      // (one with several directions never fires)
                 UISwipeGestureRecognizer *g = [[UISwipeGestureRecognizer alloc] initWithTarget:clPanel action:@selector(cl_keyboard:)]; g.direction = k == 0 ? UISwipeGestureRecognizerDirectionUp : k == 1 ? UISwipeGestureRecognizerDirectionDown : k == 2 ? UISwipeGestureRecognizerDirectionLeft : UISwipeGestureRecognizerDirectionRight;
                 g.delegate = clPanel; g.delaysTouchesEnded = NO;
+                [g setValue:@110.0 forKey:@"minimumPrimaryMovement"]; [g setValue:@90.0 forKey:@"maximumSecondaryMovement"]; [g setValue:@0.8 forKey:@"maximumDuration"];     // long: typing does not do it
                 [manager addGestureRecognizer:g toDisplayWithIdentity:[screen displayIdentity]]; rl_when_app_gone(g, @selector(setEnabled:), NO); [clSwipes addObject:g];
             }
         }
-        for (UISwipeGestureRecognizer *g in clSwipes) {
-            g.enabled = NO;
-            [g setValue:@(clSwipeMode == 0 ? 110.0 : 65.0) forKey:@"minimumPrimaryMovement"];
-            [g setValue:@(clSwipeMode == 0 ? 90.0 : 38.0) forKey:@"maximumSecondaryMovement"];
-            [g setValue:@0.8 forKey:@"maximumDuration"];
-            g.enabled = YES;
+        for (UISwipeGestureRecognizer *g in clSwipes) g.enabled = YES;
+        NSLog(@"[ClipLog] swipe up on the keyboard is on (%lu displays)", (unsigned long)clSwipes.count / 4);
+    } @catch (NSException *e) { NSLog(@"[ClipLog] keyboard swipe: %@", e); }
+}
+static void clPlaceStrip(void) {
+    @try {
+        int side = rl_pref_choice(CL, "open") - 1; UIWindowScene *scene = side == 0 || side == 1 ? clScene() : nil;      // keyboard, right, left, off
+        if (!scene) { clStrip.hidden = YES; return; }
+        if (!clPanel) { clShow(); clOpen = NO; clWindow.hidden = YES; }                                  // (makes the panel: it is the gesture's target)
+        CGRect s = scene.screen.bounds; CGFloat w = 14;
+        if (!clStrip) {
+            clStrip = [[UIWindow alloc] initWithWindowScene:scene]; clStrip.windowLevel = 1100; clStrip.tag = CL_TAG; clStrip.backgroundColor = [UIColor clearColor];
+            UISwipeGestureRecognizer *up = [[UISwipeGestureRecognizer alloc] initWithTarget:clPanel action:@selector(cl_swiped:)]; up.direction = UISwipeGestureRecognizerDirectionUp; [clStrip addGestureRecognizer:up];
+            rl_when_app_gone(clStrip, @selector(setHidden:), YES);
         }
-    } @catch (NSException *e) { NSLog(@"[ClipLog] swipe: %@", e); }
+        clStrip.frame = clFixed(CGRectMake(side ? 0 : s.size.width - w, round(s.size.height * 0.55), w, round(s.size.height * 0.35)), s.size, clOrientation()); clStrip.hidden = NO;
+    } @catch (NSException *e) { NSLog(@"[ClipLog] strip: %@", e); }
 }
 
 // iOS's question comes from the process "pasted" as an alert of SpringBoard. With the setting "allow" it is answered here and not
-// shown - only the one for a read of ours: one answer per read, within 5 seconds. What other apps ask is always shown.
+// shown - only the one for a read of ours, or of the app that an entry of the list is pasted into (clPaste): one answer each,
+// within 5 seconds. What other apps ask is always shown.
 @interface NSObject (ClipLogQuestion) - (void)_sendResponseAndCleanUp:(int)response; @end
 %hook SBAlertItemsController
 - (void)activateAlertItem:(id)item {
-    if (!clEnabled) { %orig; return; }
-    int how = rl_pref_choice(CL, "allow"); BOOL ours = NO;
-    @try { ours = how > 0 && CFAbsoluteTimeGetCurrent() - clAsked < 5 && [item isKindOfClass:objc_getClass("SBUserNotificationAlert")] && [[item valueForKey:@"alertSource"] isEqual:@"pasted"]; } @catch (NSException *e) { NSLog(@"[ClipLog] question: %@", e); }
-    if (!ours) { %orig; return; } clAsked = 0;
+    int how = rl_pref_choice(CL, "allow"); BOOL ours = NO, chosen = how == 1 && CFAbsoluteTimeGetCurrent() - clPasted < 5;
+    @try { ours = how > 0 && (chosen || CFAbsoluteTimeGetCurrent() - clAsked < 5) && [item isKindOfClass:objc_getClass("SBUserNotificationAlert")] && [[item valueForKey:@"alertSource"] isEqual:@"pasted"]; } @catch (NSException *e) { NSLog(@"[ClipLog] question: %@", e); }
+    if (!ours) { %orig; return; } if (chosen) clPasted = 0; else clAsked = 0;
     dispatch_async(dispatch_get_main_queue(), ^{ @try { [item _sendResponseAndCleanUp:how == 1 ? 1 : 0]; NSLog(@"[ClipLog] the paste was %@", how == 1 ? @"allowed" : @"not allowed"); } @catch (NSException *e) { NSLog(@"[ClipLog] question: %@", e); } });
 }
 %end
 
-static BOOL clSetEnabled(BOOL enabled) {
-    clGeneration++;
-    clEnabled = enabled;
-    if (!enabled) {
-        if (clPasteToken >= 0) { notify_cancel(clPasteToken); clPasteToken = -1; }
-        if (clToggleToken >= 0) { notify_cancel(clToggleToken); clToggleToken = -1; }
-        [clQueue cancelAllOperations];
-        clAsked = 0;
-        if (clVDown) clKey(0x19, 0);
-        if (clCommandDown) clKey(0xE3, 0);
-        clOpen = NO; ++clTurn;
-        clWindow.hidden = YES;
-        clSwipeMode = 3;
-        for (UISwipeGestureRecognizer *g in clSwipes) g.enabled = NO;
-        return YES;
-    }
-    NSUInteger generation = clGeneration;
-    if (clPasteToken < 0 && notify_register_dispatch("com.apple.pasteboard.notify.changed", &clPasteToken, dispatch_get_main_queue(), ^(int t) {
-        if (!clEnabled || generation != clGeneration || rl_pref_bool(CL, "late")) return;
-        clLook(); clLookAgain(clSeen, 0);
-    }) != NOTIFY_STATUS_OK) clPasteToken = -1;
-    if (clToggleToken < 0 && notify_register_dispatch("com.34306.cliplog.toggle", &clToggleToken, dispatch_get_main_queue(), ^(int t) {
-        if (!clEnabled || generation != clGeneration) return;
-        @try { clShow(); } @catch (NSException *e) { NSLog(@"[ClipLog] panel: %@", e); }
-    }) != NOTIFY_STATUS_OK) clToggleToken = -1;
-    @try { clSeen = [UIPasteboard generalPasteboard].changeCount; } @catch (NSException *e) {}
-    clPlaceSwipe();
-    return YES;
-}
-
 %ctor {
     clLoad(); clThumbs = [NSCache new]; clThumbs.countLimit = 60;
-    %init;
-    rl_native_lifecycle(CL, ^BOOL(BOOL enabled) { return clSetEnabled(enabled); });
-    NSUInteger generation = clGeneration;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ if (clEnabled && generation == clGeneration) clSetEnabled(YES); });
-    rl_pref_changed(CL, ^{ if (clEnabled) clPlaceSwipe(); });
+    static int t1, t2;
+    notify_register_dispatch("com.apple.pasteboard.notify.changed", &t1, dispatch_get_main_queue(), ^(int t) { if (rl_pref_bool(CL, "late")) return; clLook(); clLookAgain(clSeen, 0); });       // told of a change: nothing asks all the time
+    notify_register_dispatch("com.34306.cliplog.toggle", &t2, dispatch_get_main_queue(), ^(int t) { @try { clShow(); } @catch (NSException *e) { NSLog(@"[ClipLog] panel: %@", e); } });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ @try { clSeen = [UIPasteboard generalPasteboard].changeCount; } @catch (NSException *e) {} clPlaceSwipe(); clPlaceStrip(); });
+    rl_pref_changed(CL, ^{ clPlaceSwipe(); clPlaceStrip(); });
 }

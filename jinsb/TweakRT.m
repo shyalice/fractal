@@ -461,6 +461,21 @@ void rl_objc_setAssociatedObject(id o, const void *key, id value, objc_Associati
     rl_assoc_store(p, key, value);
 }
 
+void rl_tweakrt_reset(void) {
+    if (g_toks) @synchronized (g_toks) {
+        for (NSNumber *key in g_toks) {
+            rl_ivar *t = (rl_ivar *)(void *)key.unsignedLongLongValue;
+            if (t->isobj && t->cell) CFRelease(t->cell);
+            free(t);
+        }
+        [g_toks removeAllObjects];
+    }
+    if (g_meths) @synchronized (RLProxy.class) {
+        for (NSNumber *key in g_meths) free((void *)key.unsignedLongLongValue);
+        [g_meths removeAllObjects];
+    }
+}
+
 // ---------------- files the sandbox keeps from this app ----------------
 // +[NSDictionary dictionaryWithContentsOfFile:] and friends: when the local read gives nothing, SpringBoard reads
 // the file (a tweak expects SpringBoard's view of the file system) and the result is copied.

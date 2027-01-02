@@ -942,3 +942,25 @@ NSString *script_eval(NSString *code) {
     if (rl_on_tweak_thread()) run(); else dispatch_sync(rl_tweak_queue(), run);
     return out ?: @"undefined";
 }
+
+void script_reset(void) {
+    if (!gTweaks) return;
+    void (^clean)(void) = ^{
+        NSArray<ScriptTweak *> *all;
+        @synchronized (gTweaks) { all = [gTweaks.allValues copy]; [gTweaks removeAllObjects]; }
+        for (ScriptTweak *tw in all) {
+            tw.active = NO;
+            for (dispatch_source_t timer in tw.sourceTimers) dispatch_source_cancel(timer);
+            for (dispatch_source_t timer in tw.springboardTimers) dispatch_source_cancel(timer);
+            [tw.sourceTimers removeAllObjects];
+            [tw.springboardTimers removeAllObjects];
+            [tw.switches removeAllObjects];
+            [tw.prefCallbacks removeAllObjects];
+            [tw.fixed removeAllObjects];
+            [tw.keep removeAllObjects];
+            tw.context = nil;
+        }
+        gRuntimeStopped = false;
+    };
+    if (rl_on_tweak_thread()) clean(); else dispatch_sync(rl_tweak_queue(), clean);
+}

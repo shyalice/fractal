@@ -2,7 +2,7 @@
 // jinsb's folder itself. Tweak.x is the same tweak inside jinsb: it takes over where SpringBoard may not read there.
 const TAG = 0x54484D, files = cls("NSFileManager").defaultManager(), images = cls("NSCache").alloc().init(); let folder = pref("_documents") + "/Themes";
 if (!files.isReadableFileAtPath_(folder) || !files.contentsOfDirectoryAtPath_error_(folder, null)) throw new Error("the folder of the themes cannot be read from here");
-let pictures = null, own = false, waiting = null, waitingScheduled = false, waitingGeneration = 0;
+let pictures = null, own = false, waiting = null;          // bundle identifier (lower case) -> picture; the pictures bring their own shape
 
 // com.apple.mobilesafari-large@3x~iphone.png -> com.apple.mobilesafari
 const nameOf = file => { let n = file.replace(/\.[^.]*$/, "").toLowerCase(); for (const end of ["~iphone", "~ipad", "@3x", "@2x", "-large"]) if (n.endsWith(end)) n = n.slice(0, -end.length); return n; };
@@ -27,30 +27,10 @@ function dress(view, off) {
   over.setImage_(image);
 }
 const each = (list, off) => { for (const view of list) try { dress(view, off); } catch (e) { log("icon: " + e); } }, all = off => each(views("SBIconView"), off);
-function drain(off, generation) {
-  if (generation !== waitingGeneration) return;
-  waitingScheduled = false;
-  if (!waiting || !waiting.size) { waiting = null; return; }
-  const batch = [];
-  for (const view of waiting) {
-    batch.push(view); waiting.delete(view);
-    if (batch.length >= 32) break;
-  }
-  each(batch, off);
-  if (waiting && waiting.size) {
-    waitingScheduled = true;
-    after(0, () => drain(off, generation));
-  } else waiting = null;
-}
 if (!hook("SBIconView", "setIcon:", (self, orig) => {
-  orig(); if (!pictures || !pictures.size) return;
-  if (!waiting) waiting = new Set();
-  waiting.add(self);
-  if (waitingScheduled) return;
-  const generation = waitingGeneration;
-  waitingScheduled = true;
-  after(0, () => drain(false, generation));
+  orig(); if (!pictures || !pictures.size) return; if (waiting) { waiting.add(self); return; }
+  waiting = new Set([self]); after(0, () => { const list = waiting; waiting = null; each(list); });
 })) throw new Error("no icons");
-read(); if (pictures) all(); onPrefs(() => { waitingGeneration++; waiting = null; waitingScheduled = false; folder = pref("_documents") + "/Themes"; all(true); read();       // (an update of jinsb moves its folder)
+read(); if (pictures) all(); onPrefs(() => { folder = pref("_documents") + "/Themes"; all(true); read();       // (an update of jinsb moves its folder)
   all(); });
-onSwitch(on => { waitingGeneration++; waiting = null; waitingScheduled = false; all(!on); });
+onSwitch(on => { waiting = null; all(!on); });

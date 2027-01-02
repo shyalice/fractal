@@ -34,3 +34,4 @@ xcuserdata/
 
 # External source packages
 /source_packages/
+__pycache__/

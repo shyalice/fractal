@@ -991,3 +991,27 @@ void rl_hook_orig(int token, uint8_t *frame, uint8_t *ret) { rl_orig_dispatch((u
 void MSHookFunction(void *symbol, void *replace, void **result) {
     rl_log(@"[HOOK] MSHookFunction is not available: SpringBoard's code cannot be patched (the original is returned)"); if (result) *result = symbol;
 }
+
+void rl_hooks_reset(void) {
+    pthread_mutex_lock(&g_blklock);
+    for (int i = 0; i < BLK_MAX; i++) if (g_bs[i].local) CFRelease(g_bs[i].local);
+    memset(g_bs, 0, sizeof g_bs);
+    pthread_mutex_unlock(&g_blklock);
+    pthread_mutex_lock(&g_gatelock);
+    if (g_gotL && g_gotL != MAP_FAILED) munmap(g_gotL, 0x4000 * GOT_PAGES);
+    g_gotL = NULL; g_ngot = 0; g_gate_ok = 0; g_gate_failed = 0; g_nst = 0; g_stused = 0;
+    memset(g_gotpage, 0, sizeof g_gotpage); memset(g_st, 0, sizeof g_st);
+    pthread_mutex_unlock(&g_gatelock);
+    pthread_mutex_lock(&g_entlock);
+    free(g_ent); g_ent = NULL; g_nent = 0; g_nstub = 0;
+    for (int i = 0; i < RL_MAXSTUB; i++) g_stub_ent[i] = -1;
+    if (g_sigcache) @synchronized (g_sigcache) { [g_sigcache removeAllObjects]; }
+    pthread_mutex_unlock(&g_entlock);
+    os_unfair_lock_lock(&g_lm_lock);
+    [g_lm_cache removeAllObjects]; [g_lm_supers removeAllObjects];
+    os_unfair_lock_unlock(&g_lm_lock);
+    g_armed = 1; g_depth = 0; g_have = 0; g_reply_pending = 0; g_quiet_turns = 0; g_resent = 0;
+    g_dm_gen = 0; g_lost = 0; g_pb_waiters = 0; g_frozen = 0;
+    g_dm_sig = 0; g_dm_list = 0; g_dm_after = 0; g_dm_master = 0; g_dm_timer = 0; g_dm_nmsgs = 0;
+    memset(g_retk, 0, sizeof g_retk); memset(g_rettgt, 0, sizeof g_rettgt); memset(g_ent_ns, 0, sizeof g_ent_ns);
+}

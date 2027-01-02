@@ -37,7 +37,13 @@ static NSMutableDictionary<NSString *, NSNumber *> *tweaks(void) { static NSMuta
 static NSNumber *state(NSString *identifier) { NSMutableDictionary *d = tweaks(); @synchronized (d) { return d[identifier]; } }        // ... but this is asked from anywhere: nil = not there, else on or off
 static void set_state(NSString *identifier, NSNumber *on) { NSMutableDictionary *d = tweaks(); @synchronized (d) { if (on) d[identifier] = on; else [d removeObjectForKey:identifier]; } }
 
-BOOL rl_resident_wanted(void) { return ![[NSUserDefaults.standardUserDefaults objectForKey:kResident] isEqual:@NO]; }
+BOOL rl_resident_wanted(void) {
+#ifdef RL_APP_ENGINE
+    extern uint64_t g_inj_excname;
+    if (!g_inj_excname) return NO;
+#endif
+    return ![[NSUserDefaults.standardUserDefaults objectForKey:kResident] isEqual:@NO];
+}
 
 // ---------------- JavaScript there ----------------
 static NSString *js(NSString *code) {         // the result as text; nil = an exception (logged) or no answer
@@ -313,3 +319,13 @@ BOOL rl_resident_adopt(NSArray<NSString *> *identifiers) {
     return ok;
 }
 NSString *rl_resident_eval(NSString *code) { __block NSString *r; on_queue(^{ if (!ready(YES)) { r = @"not possible here, see the log"; return; } r = call(@"evaluate", @[code]) ?: @"exception, see the log"; drain(); }); return r; }
+void rl_resident_reset(void) {
+    on_queue(^{
+        g_ctx = 0;
+        g_failed = 0;
+        g_incompatible = false;
+        g_accept_incompatible = false;
+        NSMutableDictionary *d = tweaks();
+        @synchronized (d) { [d removeAllObjects]; }
+    });
+}

@@ -235,6 +235,7 @@ void keep_stopping(void) {
         if (rl_on_tweak_thread()) clear(); else dispatch_async(rl_tweak_queue(), clear);
     }
 }
+void rl_stop_keepalive(void) { keep_stopping(); }
 void keep_still_here(void) { if (keep_is_on(kKeepRunning) && g_kept && running()) { record(NULL); if (!g_rec.wanted) record(^(keep_record *r) { r->wanted = 1; }); } }
 NSString *keep_restart(void) {
     if (kernel_busy() || app_is_entering()) return T(@"Another app is being entered right now.");

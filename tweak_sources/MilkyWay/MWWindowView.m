@@ -535,6 +535,8 @@
 
     mw_keyboard_detach(self.bundleIdentifier);
 
+    mw_keyboard_detach(self.bundleIdentifier);
+
     // Stop keep-alive timer
     [MWSceneHelper stopKeepAliveForBundleID:self.bundleIdentifier];
 

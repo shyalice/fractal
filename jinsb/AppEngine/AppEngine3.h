@@ -17,6 +17,7 @@
 #define g_inj_main_thread_port ae3_g_inj_main_thread_port
 #define g_inj_ready ae3_g_inj_ready
 #define g_inj_sbpid ae3_g_inj_sbpid
+#define g_inj_stopping ae3_g_inj_stopping
 #define g_local_handoff ae3_g_local_handoff
 #define g_pumpA ae3_g_pumpA
 #define g_pumpB ae3_g_pumpB
@@ -24,6 +25,7 @@
 #define g_pump_is_tweak_thread ae3_g_pump_is_tweak_thread
 #define g_pump_loop ae3_g_pump_loop
 #define g_pump_sign ae3_g_pump_sign
+#define g_rl_gen ae3_g_rl_gen
 #define g_rl_keepalive ae3_g_rl_keepalive
 #define g_rl_ready ae3_g_rl_ready
 #define g_slow_to_ ae3_g_slow_to_
@@ -41,6 +43,7 @@
 #define inject_app_channel ae3_inject_app_channel
 #define inject_bootstrap ae3_inject_bootstrap
 #define inject_local ae3_inject_local
+#define inject_reset ae3_inject_reset
 #define inject_set_target ae3_inject_set_target
 #define inject_target_phase2 ae3_inject_target_phase2
 #define pump_begin ae3_pump_begin
@@ -52,10 +55,12 @@
 #define pump_cstr ae3_pump_cstr
 #define pump_end ae3_pump_end
 #define pump_fn ae3_pump_fn
+#define pump_fn_reset ae3_pump_fn_reset
 #define pump_frame ae3_pump_frame
 #define pump_invoking ae3_pump_invoking
 #define pump_local_create ae3_pump_local_create
 #define pump_own ae3_pump_own
+#define pump_reset ae3_pump_reset
 #define pump_ret ae3_pump_ret
 #define pump_run ae3_pump_run
 #define pump_scratch ae3_pump_scratch
@@ -103,6 +108,7 @@
 #define rl_device_fits ae3_rl_device_fits
 #define rl_device_is_duo ae3_rl_device_is_duo
 #define rl_dump_views ae3_rl_dump_views
+#define rl_engine_reset ae3_rl_engine_reset
 #define rl_ent ae3_rl_ent
 #define rl_excport ae3_rl_excport
 #define rl_export ae3_rl_export
@@ -126,6 +132,7 @@
 #define rl_hooks_install_pending ae3_rl_hooks_install_pending
 #define rl_hooks_remove_all ae3_rl_hooks_remove_all
 #define rl_hooks_remove_owner ae3_rl_hooks_remove_owner
+#define rl_hooks_reset ae3_rl_hooks_reset
 #define rl_hooks_set_owner_active ae3_rl_hooks_set_owner_active
 #define rl_hooks_wait_quiet ae3_rl_hooks_wait_quiet
 #define rl_import ae3_rl_import
@@ -179,14 +186,15 @@
 #define rl_remote_class ae3_rl_remote_class
 #define rl_remote_class_is_standin ae3_rl_remote_class_is_standin
 #define rl_remote_class_is_tweak ae3_rl_remote_class_is_tweak
+#define rl_resident_accept_incompatible ae3_rl_resident_accept_incompatible
 #define rl_resident_adopt ae3_rl_resident_adopt
 #define rl_resident_builtin ae3_rl_resident_builtin
 #define rl_resident_check_engine ae3_rl_resident_check_engine
 #define rl_resident_eval ae3_rl_resident_eval
 #define rl_resident_has ae3_rl_resident_has
 #define rl_resident_incompatible ae3_rl_resident_incompatible
-#define rl_resident_accept_incompatible ae3_rl_resident_accept_incompatible
 #define rl_resident_is_active ae3_rl_resident_is_active
+#define rl_resident_reset ae3_rl_resident_reset
 #define rl_resident_set_active ae3_rl_resident_set_active
 #define rl_resident_start ae3_rl_resident_start
 #define rl_resident_stop ae3_rl_resident_stop
@@ -215,6 +223,7 @@
 #define rl_tweak_queue ae3_rl_tweak_queue
 #define rl_tweak_set ae3_rl_tweak_set
 #define rl_tweak_switched ae3_rl_tweak_switched
+#define rl_tweakrt_reset ae3_rl_tweakrt_reset
 #define rl_tweaks_start ae3_rl_tweaks_start
 #define rl_twin_remote ae3_rl_twin_remote
 #define rl_when_app_gone ae3_rl_when_app_gone
@@ -226,6 +235,7 @@
 #define script_is_running ae3_script_is_running
 #define script_kill_all ae3_script_kill_all
 #define script_reload_all ae3_script_reload_all
+#define script_reset ae3_script_reset
 #define script_resume_all ae3_script_resume_all
 #define script_runtime_stopped ae3_script_runtime_stopped
 #define script_set_active ae3_script_set_active

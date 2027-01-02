@@ -41,8 +41,9 @@ void rl_log(NSString *f, ...) { va_list ap; va_start(ap, f); NSString *s = [[NSS
 extern const void *_dyld_get_shared_cache_range(size_t *length);
 int g_rl_ready;
 
-enum { F_META = 1, F_NOOWN = 2, F_CLASS = 4, F_SHADOW = 8, F_BORN = 64 };      // F_BORN: a tweak object made (or initialized) during this run of the app
-@interface RLProxy () { @public uint64_t _r, _rcls; NSString *_cname; uint32_t _flags; __unsafe_unretained Class _cls; NSUInteger _hash; BOOL _hashed; NSMutableDictionary *_assoc; }
+enum { F_META = 1, F_NOOWN = 2, F_CLASS = 4, F_SHADOW = 8, F_WEAK = 16, F_KEPT = 32, F_BORN = 64 };      // F_BORN: a tweak object made (or initialized) during this run of the app
+static uint64_t g_rl_gen;
+@interface RLProxy () { @public uint64_t _r, _rcls, _gen; NSString *_cname; uint32_t _flags; __unsafe_unretained Class _cls; NSUInteger _hash; BOOL _hashed; NSMutableDictionary *_assoc; }
 + (instancetype)rl_rawAlloc;
 @end
 @interface NSInvocation (RLPrivate)
@@ -52,69 +53,9 @@ enum { F_META = 1, F_NOOWN = 2, F_CLASS = 4, F_SHADOW = 8, F_BORN = 64 };      /
 // ---------------- raw calls ----------------
 // Releases of remote objects are collected and sent in the unused slots of later pump turns on SpringBoard's main
 // queue: for SpringBoard that is like an autorelease pool that drains between two of its own activities.
-static os_unfair_lock g_rellock = OS_UNFAIR_LOCK_INIT;
-static uint64_t *g_rel;
-static size_t g_relcap, g_relhead, g_nrel;
-static BOOL g_relScheduled;
-static void drain_releases(void);
-
-void rl_release_later(uint64_t r) {
-    if (!r || (r >> 63)) return;
-    BOOL schedule = NO;
-    os_unfair_lock_lock(&g_rellock);
-    if (g_nrel == g_relcap) {
-        size_t cap = g_relcap ? g_relcap * 2 : 8192;
-        uint64_t *larger = malloc(cap * sizeof(*larger));
-        if (larger) {
-            for (size_t i = 0; i < g_nrel; i++) larger[i] = g_rel[(g_relhead + i) % g_relcap];
-            free(g_rel); g_rel = larger; g_relcap = cap; g_relhead = 0;
-        }
-    }
-    if (g_nrel < g_relcap) {
-        g_rel[(g_relhead + g_nrel) % g_relcap] = r;
-        g_nrel++;
-    }
-    if (!g_relScheduled && g_nrel && g_rl_ready && !g_inj_local) { g_relScheduled = YES; schedule = YES; }
-    os_unfair_lock_unlock(&g_rellock);
-    if (schedule) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC), rl_tweak_queue(), ^{ drain_releases(); });
-}
-static int rel_take(uint64_t *o, int max) {
-    os_unfair_lock_lock(&g_rellock);
-    int n = (int)MIN(g_nrel, (size_t)max);
-    for (int i = 0; i < n; i++) {
-        o[i] = g_rel[g_relhead];
-        g_relhead = (g_relhead + 1) % g_relcap;
-    }
-    g_nrel -= n;
-    os_unfair_lock_unlock(&g_rellock);
-    return n;
-}
-static void drain_releases(void) {
-    if (g_rl_ready && inj_target_alive()) {
-        Pump *p = &g_pumpA;
-        uint64_t fn = pump_fn("objc_release"), rel[PUMP_K];
-        // Spread deferred destruction over several run-loop turns, even after a long sleep.
-        for (int turn = 0; turn < 4; turn++) {
-            pump_begin(p);
-            int n = rel_take(rel, PUMP_K);
-            for (int i = 0; i < n; i++) {
-                uint64_t *f = pump_frame(p, i);
-                memset(f, 0, PUMP_FRAME); f[0] = rel[i];
-                pump_set(p, i, fn, -1, PUMP_FRAME);
-            }
-            int error = n ? pump_run(p, n, 30000) : 0;
-            pump_end(p);
-            if (!n || error) break;
-        }
-    } else {
-        os_unfair_lock_lock(&g_rellock); g_relhead = g_nrel = 0; os_unfair_lock_unlock(&g_rellock);
-    }
-    os_unfair_lock_lock(&g_rellock);
-    BOOL again = g_nrel != 0;
-    g_relScheduled = again;
-    os_unfair_lock_unlock(&g_rellock);
-    if (again) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC), rl_tweak_queue(), ^{ drain_releases(); });
-}
+static os_unfair_lock g_rellock = OS_UNFAIR_LOCK_INIT; static uint64_t g_rel[8192]; static int g_nrel;
+void rl_release_later(uint64_t r) { if (!r || (r >> 63)) return; os_unfair_lock_lock(&g_rellock); if (g_nrel < 8192) g_rel[g_nrel++] = r; os_unfair_lock_unlock(&g_rellock); }
+static int rel_take(uint64_t *o, int max) { os_unfair_lock_lock(&g_rellock); int n = g_nrel < max ? g_nrel : max; for (int i = 0; i < n; i++) o[i] = g_rel[--g_nrel]; os_unfair_lock_unlock(&g_rellock); return n; }
 
 extern void rl_local_invoke(void *fn, void *retbuf, void *frame, uint64_t size);
 int rl_raw(uint64_t fn, const void *frame, uint32_t flen, void *ret, int retain) { return rl_raw2(fn, frame, flen, ret, retain, NULL, NULL, 0); }
@@ -130,19 +71,16 @@ int rl_raw2(uint64_t fn, const void *frame, uint32_t flen, void *ret, int retain
         for (int i = 0; i < ncells; i++) if (*(uint64_t *)lcells[i]) { uint8_t f2[RL_FRAME] = {0}, r2[RL_FRAME]; RL_X(f2, 0) = *(uint64_t *)lcells[i]; rl_parked_call(pump_fn("objc_retain"), f2, RL_FRAME, r2); }
         return 0;
     }
-    uint64_t rel[PUMP_K], relfn = pump_fn("objc_release"), retfn = pump_fn("objc_retain"); Pump *p = &g_pumpA;
-    // Use spare slots, and let the paced drain handle the remainder instead of blocking the caller behind a backlog.
-    pump_begin(p); int k = 0;
-    memcpy(pump_frame(p, 0), frame, flen); pump_set(p, k++, fn, -1, flen);
-    if (retain) pump_set(p, k++, retfn, 0, RL_FRAME);
-    for (int i = 0; i < ncells && k < PUMP_K; i++) pump_set_at(p, k++, retfn, cells[i]);
-    int nr = rel_take(rel, PUMP_K - k);
-    for (int i = 0; i < nr; i++) {
-        uint64_t *f = pump_frame(p, k); memset(f, 0, PUMP_FRAME); f[0] = rel[i];
-        pump_set(p, k++, relfn, -1, PUMP_FRAME);
+    uint64_t rel[PUMP_K], relfn = pump_fn("objc_release"), retfn = pump_fn("objc_retain"); Pump *p = &g_pumpA; int e = 0;
+    for (int first = 1;; first = 0) {       // one turn for the call (plus up to 3 pending releases); more turns while many releases wait
+        pump_begin(p); int k = 0;
+        if (first) { memcpy(pump_frame(p, 0), frame, flen); pump_set(p, k++, fn, -1, flen); if (retain) pump_set(p, k++, retfn, 0, RL_FRAME);
+            for (int i = 0; i < ncells && k < PUMP_K; i++) pump_set_at(p, k++, retfn, cells[i]); }      // objc_retain(*cell): the cell is the register frame
+        int nr = rel_take(rel, PUMP_K - k);
+        for (int i = 0; i < nr; i++) { uint64_t *f = pump_frame(p, k); memset(f, 0, PUMP_FRAME); f[0] = rel[i]; pump_set(p, k++, relfn, -1, PUMP_FRAME); }
+        int e2 = k ? pump_run(p, k, 30000) : 0; if (first) { e = e2; if (!e) memcpy(ret, pump_ret(p, 0), RL_FRAME); }
+        pump_end(p); if (e2 || g_nrel < 64) break;
     }
-    int e = pump_run(p, k, 30000); if (!e) memcpy(ret, pump_ret(p, 0), RL_FRAME);
-    pump_end(p);
     return e;
 }
 static uint64_t callv(uint64_t fn, int retain, int n, va_list ap, uint64_t a0, uint64_t a1, int skip) {
@@ -173,10 +111,10 @@ NSString *rl_string(uint64_t rs) {
     if (!rs) return nil; uint64_t t; char *l = rl_scratch(2048, &t); rl_c("strlcpy", 3, t, rs, 2048ull); return [NSString stringWithUTF8String:l];
 }
 
-static NSMutableDictionary *g_selcache, *g_clscache, *g_typecache, *g_rootedcache, *g_signatures, *g_layouts, *g_clsproxies, *g_clsbyptr, *g_kinds, *g_exp_r2l;
+static NSMutableDictionary *g_selcache, *g_clscache, *g_typecache, *g_layouts, *g_clsproxies, *g_clsbyptr, *g_kinds, *g_exp_r2l;
 static NSMapTable *g_proxies, *g_lsel, *g_exp_l2r; static CFMutableSetRef g_pinned; static pthread_mutex_t g_maplock;
 static void caches(void) { static dispatch_once_t once; dispatch_once(&once, ^{ g_selcache = [NSMutableDictionary dictionary]; g_clscache = [NSMutableDictionary dictionary]; g_typecache = [NSMutableDictionary dictionary];
-    g_rootedcache = [NSMutableDictionary dictionary]; g_signatures = [NSMutableDictionary dictionary]; g_layouts = [NSMutableDictionary dictionary]; g_clsproxies = [NSMutableDictionary dictionary]; g_clsbyptr = [NSMutableDictionary dictionary]; g_kinds = [NSMutableDictionary dictionary]; g_exp_r2l = [NSMutableDictionary dictionary];
+    g_layouts = [NSMutableDictionary dictionary]; g_clsproxies = [NSMutableDictionary dictionary]; g_clsbyptr = [NSMutableDictionary dictionary]; g_kinds = [NSMutableDictionary dictionary]; g_exp_r2l = [NSMutableDictionary dictionary];
     g_proxies = [NSMapTable strongToWeakObjectsMapTable]; g_lsel = [NSMapTable strongToStrongObjectsMapTable];
     g_exp_l2r = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsOpaqueMemory | NSPointerFunctionsOpaquePersonality valueOptions:NSPointerFunctionsStrongMemory];
     CFSetCallBacks cb = { 0, kCFTypeSetCallBacks.retain, kCFTypeSetCallBacks.release, NULL, NULL, NULL }; g_pinned = CFSetCreateMutable(NULL, 0, &cb);       // identity, no -hash / -isEqual:
@@ -200,51 +138,34 @@ uint64_t rl_class(const char *name) {
     uint64_t r = rl_c("objc_getClass", 1, rl_cstr(name)); if (r) @synchronized (g_clscache) { g_clscache[@(name)] = @(r); } return r;
 }
 // type encoding of a method of a remote class (instance method of that class object: pass the metaclass for class methods)
-static NSString *types_for(uint64_t rcls, SEL sel) {
-    if (!rcls) return nil; caches(); NSNumber *classKey = @(rcls), *selectorKey = @((uintptr_t)(void *)sel); NSString *t;
-    @synchronized (g_typecache) { t = g_typecache[classKey][selectorKey]; }
+static const char *types_for(uint64_t rcls, SEL sel) {
+    if (!rcls) return NULL; caches(); NSString *key = [NSString stringWithFormat:@"%llx %s", rcls, sel_getName(sel)]; NSString *t;
+    @synchronized (g_typecache) { t = g_typecache[key]; }
     if (!t) { uint64_t m = rl_c("class_getInstanceMethod", 2, rcls, rl_sel(sel_getName(sel))); t = m ? rl_string(rl_c("method_getTypeEncoding", 1, m)) : @"";
-        @synchronized (g_typecache) {
-            NSMutableDictionary *methods = g_typecache[classKey];
-            if (!methods) g_typecache[classKey] = methods = [NSMutableDictionary dictionary];
-            if (!methods[selectorKey]) methods[selectorKey] = t ?: @"";
-            t = methods[selectorKey];
-        } }
-    return t.length ? t : nil;
+        @synchronized (g_typecache) { if (!g_typecache[key]) g_typecache[key] = t ?: @""; t = g_typecache[key]; } }
+    return t.length ? t.UTF8String : NULL;
 }
 // A method the class does not have but the object forwards (UITextField passes setKeyboardType: and the other text
 // input traits on to an object of its own): the object's own signature says how it is called.
 static int rooted_in_nsobject(uint64_t rcls) {       // asked once per class
-    caches(); NSNumber *key = @(rcls); NSNumber *known; @synchronized (g_rootedcache) { known = g_rootedcache[key]; }
+    caches(); NSString *key = [NSString stringWithFormat:@"%llx root", rcls]; NSString *known; @synchronized (g_typecache) { known = g_typecache[key]; }
     if (!known) { uint64_t c = rcls, up; int n = 0; while (n++ < 64 && (up = rl_c("class_getSuperclass", 1, c))) c = up;
-        known = @(c == rl_class("NSObject")); @synchronized (g_rootedcache) { g_rootedcache[key] = known; } }
-    return known.boolValue;
+        known = c == rl_class("NSObject") ? @"y" : @"n"; @synchronized (g_typecache) { g_typecache[key] = known; } }
+    return [known isEqualToString:@"y"];
 }
 // Only for objects under NSObject: an NSProxy without a signature for the method answers both questions below with an
 // exception, and that ends SpringBoard (seen in 1.0.9 when the phone was unlocked with a MilkyWay window open).
-static NSString *types_forwarded(uint64_t r, uint64_t rcls, SEL sel) {
-    if (!r || !rcls || !rooted_in_nsobject(rcls)) return nil; const char *name = sel_getName(sel);
-    if (!(rl_m(r, "respondsToSelector:", 1, rl_sel(name)) & 1)) return nil;
-    uint64_t sig = rl_m_retained(r, "methodSignatureForSelector:", 1, rl_sel(name)); if (!sig) return nil;
+static const char *types_forwarded(uint64_t r, uint64_t rcls, SEL sel) {
+    if (!r || !rcls || !rooted_in_nsobject(rcls)) return NULL; const char *name = sel_getName(sel);
+    if (!(rl_m(r, "respondsToSelector:", 1, rl_sel(name)) & 1)) return NULL;
+    uint64_t sig = rl_m_retained(r, "methodSignatureForSelector:", 1, rl_sel(name)); if (!sig) return NULL;
     NSMutableString *t = [NSMutableString stringWithString:rl_string(rl_m(sig, "methodReturnType", 0)) ?: @""]; uint64_t n = rl_m(sig, "numberOfArguments", 0); int ok = t.length && n >= 2 && n <= 14;
     for (uint64_t i = 0; ok && i < n; i++) { NSString *arg = rl_string(rl_m(sig, "getArgumentTypeAtIndex:", 1, i)); if (arg.length) [t appendString:arg]; else ok = 0; }
-    rl_release_later(sig); if (!ok) return nil;
-    @synchronized (g_typecache) {
-        NSMutableDictionary *methods = g_typecache[@(rcls)];
-        if (!methods) g_typecache[@(rcls)] = methods = [NSMutableDictionary dictionary];
-        methods[@((uintptr_t)(void *)sel)] = [t copy];
-    }
+    rl_release_later(sig); if (!ok) return NULL;
+    @synchronized (g_typecache) { g_typecache[[NSString stringWithFormat:@"%llx %s", rcls, name]] = [t copy]; }
     return types_for(rcls, sel);
 }
-static void types_flush(void) { caches(); @synchronized (g_typecache) { for (NSMutableDictionary *methods in g_typecache.objectEnumerator) for (NSNumber *k in methods.allKeys) if (![methods[k] length]) [methods removeObjectForKey:k]; } }      // methods were added: forget the misses
-
-static NSMethodSignature *signature_for_types(NSString *types) {
-    if (!types.length) return nil;
-    NSMethodSignature *signature; @synchronized (g_signatures) { signature = g_signatures[types]; }
-    if (signature) return signature;
-    signature = [NSMethodSignature signatureWithObjCTypes:types.UTF8String];
-    @synchronized (g_signatures) { if (!g_signatures[types] && signature) g_signatures[types] = signature; return g_signatures[types]; }
-}
+static void types_flush(void) { caches(); @synchronized (g_typecache) { for (NSString *k in g_typecache.allKeys) if (![g_typecache[k] length]) [g_typecache removeObjectForKey:k]; } }      // methods were added: forget the misses
 
 // ---------------- argument layout ----------------
 static const char *skipq(const char *t) { while (*t && strchr("rnNoORV", *t)) t++; return t; }
@@ -276,17 +197,16 @@ static void classify(const char *t, rl_slot *s, int *ngrn, int *nsrn) {
     if (s->kind == RL_FP) { if (*nsrn + s->n > 8) { s->kind = RL_UNSUPPORTED; return; } s->reg = (uint8_t)*nsrn; *nsrn += s->n; }
     else { if (*ngrn + s->n > 8) { s->kind = RL_UNSUPPORTED; return; } s->reg = (uint8_t)*ngrn; *ngrn += s->n; }
 }
-static const rl_layout *layout_for_types(NSString *types) {
-    @synchronized (g_layouts) { NSData *d = g_layouts[types]; if (d) return d.bytes; }
+const rl_layout *rl_layout_for(const char *types) {
+    caches(); @synchronized (g_layouts) { NSData *d = g_layouts[@(types)]; if (d) return d.bytes; }
     NSMutableData *d = [NSMutableData dataWithLength:sizeof(rl_layout)]; rl_layout *l = d.mutableBytes; l->ok = 1;
-    @try { NSMethodSignature *sig = signature_for_types(types); l->nargs = (int)sig.numberOfArguments; int g = 0, v = 0;
+    @try { NSMethodSignature *sig = [NSMethodSignature signatureWithObjCTypes:types]; l->nargs = (int)sig.numberOfArguments; int g = 0, v = 0;
         if (l->nargs > 14) l->ok = 0;
         for (int i = 0; i < l->nargs && l->ok; i++) { classify([sig getArgumentTypeAtIndex:i], &l->arg[i], &g, &v); if (l->arg[i].kind == RL_UNSUPPORTED) l->ok = 0; }
         classify(sig.methodReturnType, &l->ret, NULL, NULL); if (l->ret.kind == RL_UNSUPPORTED) l->ok = 0;
     } @catch (id e) { l->ok = 0; }
-    @synchronized (g_layouts) { if (!g_layouts[types]) g_layouts[types] = d; return [g_layouts[types] bytes]; }
+    @synchronized (g_layouts) { if (!g_layouts[@(types)]) g_layouts[@(types)] = d; return [g_layouts[@(types)] bytes]; }
 }
-const rl_layout *rl_layout_for(const char *types) { caches(); NSString *key = types ? [NSString stringWithUTF8String:types] : nil; return key ? layout_for_types(key) : NULL; }
 int rl_sel_family(const char *s) {
     while (*s == '_') s++; static const char *fam[] = { "alloc", "new", "copy", "mutableCopy", "init" };
     for (int i = 0; i < 5; i++) { size_t n = strlen(fam[i]); if (!strncmp(s, fam[i], n) && !islower((unsigned char)s[n])) return i == 4 ? 2 : 1; }
@@ -384,15 +304,16 @@ static int kind_of(uint64_t rc, uint64_t r) {       // by the class of r; asked 
     LOCKED(g_kinds[@(rc)] = @(kind)); return kind;
 }
 static id existing_for(uint64_t r) { __block id o; LOCKED(o = g_exp_r2l[@(r)] ?: [g_proxies objectForKey:@(r)]); return o; }
+static id g_proxy_ring[512]; static unsigned g_proxy_ring_at;
 static RLProxy *proxy_make(uint64_t r, uint64_t rc, int owned) {
-    twin_t *t = rc ? twin_by_remote(rc) : NULL; RLProxy *p = t && t->remote_rooted ? [t->local rl_rawAlloc] : [RLProxy rl_rawAlloc]; p->_r = r; p->_rcls = rc;
+    twin_t *t = rc ? twin_by_remote(rc) : NULL; RLProxy *p = t && t->remote_rooted ? [t->local rl_rawAlloc] : [RLProxy rl_rawAlloc]; p->_r = r; p->_rcls = rc; p->_gen = g_rl_gen;
     if (t && t->remote_rooted) p->_flags |= F_SHADOW;
     __block RLProxy *have = nil; LOCKED(have = [g_proxies objectForKey:@(r)]; if (!have) { [g_proxies setObject:p forKey:@(r)]; if (p->_flags & F_SHADOW) CFSetAddValue(g_pinned, (__bridge void *)p); });
     if (have) { p->_flags |= F_NOOWN; if (owned) rl_release_later(r); return have; }
     if (!owned) rl_c("objc_retain", 1, r);
     // The last few hundred proxies stay alive: a hook that gets the same icon view again a moment later finds its
     // proxy (and what is cached in it) instead of asking SpringBoard for its class and retaining it once more.
-    if (!(p->_flags & F_SHADOW)) { static id ring[512]; static unsigned at; id old; LOCKED(old = ring[at & 511]; ring[at++ & 511] = p); old = nil; }
+    if (!(p->_flags & F_SHADOW)) { id old; LOCKED(old = g_proxy_ring[g_proxy_ring_at & 511]; g_proxy_ring[g_proxy_ring_at++ & 511] = p); old = nil; }
     return p;
 }
 // An object of a tweak class that an EARLIER run of this app left in SpringBoard (a label still in a view, the target
@@ -522,7 +443,7 @@ uint64_t rl_export(id o, NSMutableArray *owned) { return export_depth(o, owned, 
 // ---------------- calls on behalf of local code ----------------
 void rl_args_out(const rl_layout *L, int first, uint8_t *f, rl_conv *cv) {
     for (int i = first; i < L->nargs; i++) { const rl_slot *s = &L->arg[i]; uint64_t *x = &RL_X(f, s->reg); if (s->kind != RL_INT) continue;
-        if (s->type == '@' && *x) { if (!cv->owned) cv->owned = [NSMutableArray array]; *x = rl_export((__bridge id)(void *)*x, cv->owned); }
+        if (s->type == '@') *x = rl_export((__bridge id)(void *)*x, cv->owned);
         else if (s->type == '#') *x = rl_remote_class((__bridge Class)(void *)*x);
         else if (s->type == ':') *x = *x ? rl_sel(sel_getName((SEL)(void *)*x)) : 0; }
     for (int i = first; i < L->nargs; i++) { const rl_slot *s = &L->arg[i]; uint64_t *x = &RL_X(f, s->reg);         // scratch memory last: the conversions above use it too
@@ -547,14 +468,13 @@ void rl_args_out_done(rl_conv *cv, int ok) {        // what the callee stored th
 void rl_call_from_local(const rl_layout *L, int first, uint64_t fn, uint64_t x0, uint64_t x1, uint64_t supercls, const uint8_t *frame, uint8_t *ret, int fam, id selfobj, const char *what) {
     memset(ret, 0, RL_FRAME); const rl_slot *s = &L->ret; int isobj = s->kind == RL_INT && s->type == '@', e = 0; id result = nil; uint64_t rv = 0; NSString *cstr = nil;
     @autoreleasepool {
-        uint8_t f[RL_FRAME], rr[RL_FRAME] = {0}; memcpy(f, frame, RL_FRAME); rl_conv cv = {0};
+        uint8_t f[RL_FRAME], rr[RL_FRAME] = {0}; memcpy(f, frame, RL_FRAME); rl_conv cv = { [NSMutableArray array] };
         rl_args_out(L, first, f, &cv);
         if (supercls) { uint64_t t; uint64_t *l = rl_scratch(16, &t); l[0] = x0; l[1] = supercls; RL_X(f, 0) = t; } else RL_X(f, 0) = x0;
         if (first >= 2) RL_X(f, 1) = x1;
         uint64_t stret_t = 0; void *stret_l = NULL; if (s->kind == RL_INDIRECT) { stret_l = rl_scratch(s->size, &stret_t); RL_X(f, 8) = stret_t; }
         e = rl_raw_conv(fn, f, rr, isobj && !fam, &cv);          // a +0 result is retained in the same turn; the alloc / init families return +1 anyway
         if (e) rl_log(@"[BRIDGE] call %s failed", what);
-        else if (first == 2 && (!strcmp(what, "setHidden:") || !strcmp(what, "setEnabled:"))) rl_deadman_note_state(x0, what, RL_X(f, 2));
         else if (isobj) { rv = RL_X(rr, 0); if (rv && !(fam == 2 && rv == x0)) result = s->sub == '?' ? rl_block_import(rv, 1) : rl_import(rv, 0, 1); }
         else if (s->kind == RL_INT && s->type == '#') RL_X(ret, 0) = (uint64_t)(__bridge void *)rl_local_class(RL_X(rr, 0));
         else if (s->kind == RL_INT && s->type == ':') RL_X(ret, 0) = (uint64_t)(void *)rl_local_sel(RL_X(rr, 0));
@@ -601,7 +521,7 @@ void rl_leftovers_clean(void) {
     if (n) rl_log(@"[TWEAK] %d view(s) an earlier run of this app had left in SpringBoard were removed", n);
 }
 static void shadow_bind(RLProxy *p, Class c) {      // +alloc of a tweak class that lives in the target: make the twin instance
-    twins_load(); twin_t *t = twin_nearest(c); p->_flags |= F_SHADOW | F_BORN; LOCKED(CFSetAddValue(g_pinned, (__bridge void *)p));
+    twins_load(); twin_t *t = twin_nearest(c); p->_flags |= F_SHADOW | F_BORN; p->_gen = g_rl_gen; LOCKED(CFSetAddValue(g_pinned, (__bridge void *)p));
     if (!t || twin_make(t)) { rl_log(@"[TWEAK] an object of class %s cannot be made in SpringBoard", class_getName(c)); return; }
     uint64_t r = rl_m(t->remote, "alloc", 0); if (!r) return; p->_r = r; p->_rcls = t->remote; LOCKED([g_proxies setObject:p forKey:@(r)]);
     if (t->is_window) rl_deadman_message(r, "setHidden:", 1);       // a window of the tweak must not stay on screen without this app
@@ -627,8 +547,8 @@ static int constraints_refused(SEL sel, uint64_t r, uint64_t rcls, const uint8_t
 }
 static void forward(NSInvocation *inv, id receiver, uint64_t r, uint64_t rcls, uint64_t supercls) {
     static ptrdiff_t off_frame; static dispatch_once_t once; dispatch_once(&once, ^{ off_frame = ivar_getOffset(class_getInstanceVariable(NSInvocation.class, "_frame")); });
-    SEL sel = inv.selector; NSString *types = types_for(rcls, sel); const rl_layout *L = types ? layout_for_types(types) : NULL;
-    if (!L || !L->ok || !r || inv.methodSignature.frameLength != RL_FRAME) { rl_log(@"[BRIDGE] cannot forward %s (%s)", sel_getName(sel), types.UTF8String ?: "no type encoding"); return; }
+    SEL sel = inv.selector; const char *types = types_for(rcls, sel); const rl_layout *L = types ? rl_layout_for(types) : NULL;
+    if (!L || !L->ok || !r || inv.methodSignature.frameLength != RL_FRAME) { rl_log(@"[BRIDGE] cannot forward %s (%s)", sel_getName(sel), types ?: "no type encoding"); return; }
     void *lframe = *(void **)((uint8_t *)(__bridge void *)inv + off_frame); uint8_t f[RL_FRAME], ret[RL_FRAME]; memcpy(f, lframe, RL_FRAME);
     if (constraints_refused(sel, r, rcls, f)) return;
     NSMutableData *sret = nil; if (L->ret.kind == RL_INDIRECT) { sret = [NSMutableData dataWithLength:L->ret.size]; RL_X(f, 8) = (uint64_t)sret.mutableBytes; }
@@ -638,6 +558,9 @@ static void forward(NSInvocation *inv, id receiver, uint64_t r, uint64_t rcls, u
     else if (L->ret.kind == RL_INDIRECT) [inv setReturnValue:sret.mutableBytes];
 }
 
+static ptrdiff_t g_flags_off; static IMP g_np_release, g_np_allows;
+static BOOL proxy_allows_weak(void *p, SEL c) { *(uint32_t *)((char *)p + g_flags_off) |= F_WEAK; return ((BOOL (*)(void *, SEL))g_np_allows)(p, c); }
+static void proxy_release(void *p, SEL c) { uint32_t *fl = (uint32_t *)((char *)p + g_flags_off); if ((*fl & (F_WEAK | F_KEPT | F_CLASS)) == F_WEAK) { *fl |= F_KEPT; return; } ((void (*)(void *, SEL))g_np_release)(p, c); }
 typedef id (*alloc_fn)(Class, SEL, void *) __attribute__((ns_returns_retained));
 static id np_alloc(Class c) __attribute__((ns_returns_retained));
 static id np_alloc(Class c) { static IMP imp; SEL s = sel_registerName("allocWithZone:"); if (!imp) imp = method_getImplementation(class_getClassMethod(NSProxy.class, s)); return ((alloc_fn)imp)(c, s, NULL); }     // +[NSProxy allocWithZone:]
@@ -650,9 +573,17 @@ static id np_alloc(Class c) { static IMP imp; SEL s = sel_registerName("allocWit
 + (instancetype)proxyForClassNamed:(NSString *)name {
     caches(); __block RLProxy *p; LOCKED(p = g_clsproxies[name]; if (!p) { p = [RLProxy rl_rawAlloc]; p->_cname = [name copy]; p->_flags = F_CLASS | F_NOOWN; g_clsproxies[name] = p; }); return p;
 }
-- (void)dealloc { if (_r && !(_flags & (F_NOOWN | F_CLASS))) rl_release_later(_r); }
-// Use normal Objective-C weak references. The bridge's bounded recent-proxy cache keeps frequently used
-// objects warm; an unreferenced proxy can be destroyed and return its remote retain.
+- (void)dealloc { if (_r && _gen == g_rl_gen && !(_flags & (F_NOOWN | F_CLASS))) rl_release_later(_r); }
+// A weak reference to a proxy (a weak table of views, a __weak variable) means "that object of SpringBoard": such a
+// proxy stays for good, with its object. The runtime asks -allowsWeakReference when a weak reference is made (inside
+// its own lock: only a flag is set there); the next -release is then swallowed, which leaves one reference for ever.
++ (void)initialize {
+    if (self != RLProxy.class) return; SEL rel = sel_registerName("release"), allows = sel_registerName("allowsWeakReference");
+    g_flags_off = ivar_getOffset(class_getInstanceVariable(self, "_flags"));
+    if (!class_respondsToSelector(NSProxy.class, rel) || !class_respondsToSelector(NSProxy.class, allows)) return;
+    g_np_release = class_getMethodImplementation(NSProxy.class, rel); g_np_allows = class_getMethodImplementation(NSProxy.class, allows);
+    class_addMethod(self, allows, (IMP)proxy_allows_weak, "B@:"); class_addMethod(self, rel, (IMP)proxy_release, "Vv@:");
+}
 - (NSString *)className { return _cname; }
 - (uint64_t)remote {
     if (!_r && _cname && g_rl_ready) { _r = rl_class(_cname.UTF8String); if (!_r) rl_log(@"[BRIDGE] class %@ does not exist in SpringBoard", _cname); else LOCKED(if (!g_clsbyptr[@(_r)]) g_clsbyptr[@(_r)] = self); }
@@ -660,13 +591,14 @@ static id np_alloc(Class c) { static IMP imp; SEL s = sel_registerName("allocWit
 }
 - (uint64_t)rcls { uint64_t r = self.remote; if (r && !_rcls) _rcls = rl_c("object_getClass", 1, r); return _rcls; }
 - (twin_t *)twin { return (_flags & F_SHADOW) ? twin_nearest(object_getClass(self)) : NULL; }
+static NSMutableSet *g_said_missing;
 - (NSMethodSignature *)methodSignatureForSelector:(SEL)sel {
-    NSString *t = types_for([self rcls], sel); if (!t && ![self twin]) t = types_forwarded(self.remote, [self rcls], sel);
+    const char *t = types_for([self rcls], sel); if (!t && ![self twin]) t = types_forwarded(self.remote, [self rcls], sel);
     if (!t) { uint64_t rc = [self rcls]; const char *own = sel_getName(sel);
-        static NSMutableSet *said; static dispatch_once_t once; dispatch_once(&once, ^{ said = [NSMutableSet set]; });       // once for a class and a method: a tweak may ask many times a second
-        NSString *what = [NSString stringWithFormat:@"%llx %s", rc, own]; @synchronized (said) { if ([said containsObject:what]) return nil; if (said.count < 2000) [said addObject:what]; }
+        static dispatch_once_t once; dispatch_once(&once, ^{ g_said_missing = [NSMutableSet set]; });       // once for a class and a method: a tweak may ask many times a second
+        NSString *what = [NSString stringWithFormat:@"%llx %s", rc, own]; @synchronized (g_said_missing) { if ([g_said_missing containsObject:what]) return nil; if (g_said_missing.count < 2000) [g_said_missing addObject:what]; }
         rl_log(@"[BRIDGE] %@ (class %@%s) has no method %s", self, rc ? rl_string(rl_c("class_getName", 1, rc)) : @"?", rc && !rooted_in_nsobject(rc) ? ", not an NSObject" : "", own); return nil; }
-    return signature_for_types(t);
+    return [NSMethodSignature signatureWithObjCTypes:t];
 }
 // A message that arrives here was not implemented by the tweak class itself, or it is the tweak's [super ...]:
 // both mean "the implementation above the tweak's classes".
@@ -676,11 +608,11 @@ static id np_alloc(Class c) { static IMP imp; SEL s = sel_registerName("allocWit
     if (!t && !rl_remote_class_is_tweak([self rcls])) { IMP imp = rl_local_method([self rcls], inv.selector); if (imp) { [inv invokeUsingIMP:imp]; return; } }
     forward(inv, self, self.remote, [self rcls], t ? twin_top(t)->remote : 0); }
 + (NSMethodSignature *)methodSignatureForSelector:(SEL)sel {
-    twins_load(); twin_t *t = twin_nearest(self); if (!t || twin_make(t)) return nil; return signature_for_types(types_for(t->rmeta, sel));
+    twins_load(); twin_t *t = twin_nearest(self); if (!t || twin_make(t)) return nil; const char *ty = types_for(t->rmeta, sel); return ty ? [NSMethodSignature signatureWithObjCTypes:ty] : nil;
 }
 + (void)forwardInvocation:(NSInvocation *)inv { twin_t *t = twin_nearest(self); if (t && !twin_make(t)) forward(inv, (id)self, t->remote, t->rmeta, twin_top(t)->rmeta); }
-+ (BOOL)respondsToSelector:(SEL)sel { if (class_respondsToSelector(object_getClass((id)self), sel)) return YES; twins_load(); twin_t *t = twin_nearest(self); return t && !twin_make(t) && types_for(t->rmeta, sel) != nil; }
-+ (BOOL)instancesRespondToSelector:(SEL)sel { if (class_respondsToSelector(self, sel)) return YES; twins_load(); twin_t *t = twin_nearest(self); return t && !twin_make(t) && types_for(t->remote, sel) != nil; }
++ (BOOL)respondsToSelector:(SEL)sel { if (class_respondsToSelector(object_getClass((id)self), sel)) return YES; twins_load(); twin_t *t = twin_nearest(self); return t && !twin_make(t) && types_for(t->rmeta, sel) != NULL; }
++ (BOOL)instancesRespondToSelector:(SEL)sel { if (class_respondsToSelector(self, sel)) return YES; twins_load(); twin_t *t = twin_nearest(self); return t && !twin_make(t) && types_for(t->remote, sel) != NULL; }
 - (BOOL)respondsToSelector:(SEL)sel {
     if ((_flags & F_SHADOW) && class_respondsToSelector(object_getClass(self), sel)) return YES;
     uint64_t r = self.remote; if (!r) return NO; if (types_for([self rcls], sel)) return YES;
@@ -716,20 +648,43 @@ static id np_alloc(Class c) { static IMP imp; SEL s = sel_registerName("allocWit
 @end
 
 // ---------------- start ----------------
+static pthread_t g_hook_thread; static int g_hook_running;
 int rl_start(void) {
     if (!g_inj_ready) return -1; caches(); twins_load();
-    static pthread_t t; static BOOL threadStarted;
-    if (!g_rl_ready) {
-        if (g_inj_excname && !threadStarted) { pthread_create(&t, NULL, rl_hook_thread_main, NULL); threadStarted = YES; }        // (the keyboard: calls, no hooks)
-        g_rl_ready = 1;
-    }
-    if (!rl_resident_check_engine()) return -2;
+    if (g_inj_excname && !pthread_create(&g_hook_thread, NULL, rl_hook_thread_main, NULL)) g_hook_running = 1;        // (the keyboard: calls, no hooks)
+    g_rl_ready = 1;
 #ifdef RL_APP_ENGINE        // only scripts run in an app; the compiled tweaks are SpringBoard's
     rl_hooks_install_pending(); script_adopt();
 #else
     rl_leftovers_clean(); rl_hooks_install_pending(); script_adopt(); rl_tweaks_start();
 #endif
     script_start_all(); return 0;
+}
+
+void rl_engine_reset(void) {
+    g_rl_ready = 0; g_inj_stopping = 1; g_rl_gen++;
+    script_reset();
+    rl_resident_reset();
+    if (g_hook_running) { pthread_join(g_hook_thread, NULL); g_hook_running = 0; }
+    rl_hooks_reset();
+    inject_reset();
+    rl_tweakrt_reset();
+    os_unfair_lock_lock(&g_rellock); g_nrel = 0; os_unfair_lock_unlock(&g_rellock);
+    pthread_mutex_lock(&g_ringlock); g_ring = RING_LO; pthread_mutex_unlock(&g_ringlock);
+    if (g_selcache) @synchronized (g_selcache) { [g_selcache removeAllObjects]; }
+    if (g_clscache) @synchronized (g_clscache) { [g_clscache removeAllObjects]; }
+    if (g_typecache) @synchronized (g_typecache) { [g_typecache removeAllObjects]; }
+    if (g_lsel) @synchronized (g_lsel) { [g_lsel removeAllObjects]; }
+    if (g_said_missing) @synchronized (g_said_missing) { [g_said_missing removeAllObjects]; }
+    if (g_proxies) {
+        LOCKED(
+            for (int i = 0; i < 512; i++) g_proxy_ring[i] = nil;
+            g_proxy_ring_at = 0;
+            [g_clsproxies removeAllObjects]; [g_clsbyptr removeAllObjects]; [g_kinds removeAllObjects];
+            [g_exp_r2l removeAllObjects]; [g_proxies removeAllObjects]; [g_exp_l2r removeAllObjects];
+            if (g_pinned) CFSetRemoveAllValues(g_pinned);
+        );
+    }
 }
 
 // ---------------- helpers ----------------
@@ -785,12 +740,6 @@ int rl_keepalive(void) {
         }
         rl_log(@"[BRIDGE] keep-alive: no assertion - keep this app in the foreground"); return -1;
     }
-}
-void rl_stop_keepalive(void) {
-    g_assertion = nil;
-    g_guard = nil;
-    g_rl_keepalive = 0;
-    rl_log(@"[BRIDGE] keep-alive released");
 }
 static uint64_t c_retained(const char *fn, uint64_t a0, uint64_t a1) { uint8_t f[RL_FRAME] = {0}, r[RL_FRAME] = {0}; RL_X(f, 0) = a0; RL_X(f, 1) = a1; return rl_raw(pump_fn(fn), f, RL_FRAME, r, 1) ? 0 : RL_X(r, 0); }
 #ifndef RL_APP_ENGINE
